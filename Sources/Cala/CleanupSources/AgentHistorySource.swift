@@ -43,9 +43,13 @@ fileprivate struct HistoryItem {
     var threadIDs: [String] = []
     /// The transcript of each thread of the family, root first.
     var members: [(id: String, path: String)] = []
+    /// The index and the folders agree on which of its threads are archived.
+    var archiveAgrees = false
+    /// Its threads as Codex's index had them.
+    var indexed: [CodexCleanupThread] = []
 }
 
-struct CodexCleanupThread: Decodable {
+struct CodexCleanupThread: Decodable, Equatable {
     let root_id: String
     let id: String
     let updated_at: Double
@@ -63,14 +67,18 @@ struct AgentHistorySource: CleanupSource {
                                  _ isCancelled: () -> Bool) -> CodexThreadDeleting?
     private let codexCLIIsRunning: () -> Bool
     private let openCodexServer: OpenCodexServer?
+    private let openReducedServer: OpenCodexServer?
     /// Waits between readings of an index that fails: another Codex process may be opening or closing it.
     private let retryDelays: [TimeInterval]
 
     /// Without `openCodexServer`, real tools use Codex's app server and injected runners use `codex delete`.
+    /// `openReducedServer` starts the same Codex for a `CodexReducedHome`.
     init(codexCLIIsRunning: @escaping () -> Bool = AgentHistorySource.hasCodexProcess,
-         openCodexServer: OpenCodexServer? = nil, retryDelays: [TimeInterval] = [0.2, 0.5, 1, 2]) {
+         openCodexServer: OpenCodexServer? = nil, openReducedServer: OpenCodexServer? = nil,
+         retryDelays: [TimeInterval] = [0.2, 0.5, 1, 2]) {
         self.codexCLIIsRunning = codexCLIIsRunning
         self.openCodexServer = openCodexServer
+        self.openReducedServer = openReducedServer
         self.retryDelays = retryDelays
     }
 
@@ -183,16 +191,28 @@ struct AgentHistorySource: CleanupSource {
     }
 
     func perform(_ row: CleanupRow, _ ctx: CleanupContext) -> CleanupRunResult {
-        guard let filter = row.conversationFilter, let approved = row.conversationItems,
-              !approved.isEmpty, approved.allSatisfy({ item in
+        guard let filter = row.conversationFilter, let selected = row.conversationItems,
+              !selected.isEmpty, selected.allSatisfy({ item in
                   switch item.operation {
                   case .commands: return row.id == "agentHistory:codex:" + filter.rawValue
                   case .removeItems: return row.id == "agentHistory:claude:" + filter.rawValue
                   default: return false
                   }
               }) else { return .init(rowID: row.id, done: false) }
+        // Canceling stops the checks and the waits, and no other conversation is started. The one that is already
+        // being deleted is finished with its whole family, so none is left halfway.
+        let request = ctx
+        var finishing = false
+        var ctx = ctx
+        ctx.isCancelled = { !finishing && (request.isCancelled() || request.stopRequested()) }
         let store = HistoryStore(ctx)
-        let scope = approved.flatMap(\.paths)
+        store.keepsReadTranscripts = true
+        let scope = selected.flatMap(\.paths)
+        // The largest first, so that most of the space is back early.
+        let approved = selected.enumerated().sorted {
+            let (a, b) = ($0.element.estimate?.bytes ?? 0, $1.element.estimate?.bytes ?? 0)
+            return a == b ? $0.offset < $1.offset : a > b
+        }.map(\.element)
         var checkedSharedScope = false
         var sharedScopeMatches = true
         var skipped = 0
@@ -200,8 +220,15 @@ struct AgentHistorySource: CleanupSource {
         var unverified = 0
         var unread = 0
         var partly = 0
+        var partlyOpen = 0
         var cliErrors = 0
         var failed = 0
+        var notRun = 0
+        // Why the conversations stayed, and what to do about it.
+        var indexUnreadable = false
+        var unreadMessage = ""
+        var lastFailure: String?
+        var codexStopped = false
         var deleted = 0
         var freed: Int64 = 0
         var problems = [String]()
@@ -238,13 +265,17 @@ struct AgentHistorySource: CleanupSource {
         let usageUnknown = tx("Its use could not be checked.", "No se pudo comprobar su uso.")
         let codexLeftFiles = tx("Codex left some conversation files in place.", "Codex conservó algunos archivos de conversación.")
         let codexFailed = tx("Codex could not delete the conversation.", "Codex no pudo borrar la conversación.")
-        let usage = SharedUsage(ctx)
+        let processes = ProcessLook(ctx)
 
         // Codex: one server for the whole selection when it offers one. It starts before any check, so that
-        // nothing waits between a check and its deletion. The conversations are checked in small groups.
+        // nothing waits between a check and its deletion.
         let usesCodex = approved.contains(where: isCodexItem)
         var server = usesCodex && !ctx.isCancelled() ? CleanupTiming.measure("Codex server start") { serverOpener(ctx).flatMap(store.codexServer) } : nil
         defer { server?.close() }
+        // Codex reads the start of every transcript twice for each deletion. Where that work can be proven
+        // unnecessary, the same Codex deletes the conversation seeing only its folder.
+        var reduced = server.flatMap { store.reducedCodex($0, reducedOpener(ctx)) }
+        defer { reduced?.close() }
         var restarts = 0
         var group: (range: Range<Int>, items: [String: HistoryItem])?
         // Bounds how long a run can wait for an index that keeps failing.
@@ -252,28 +283,65 @@ struct AgentHistorySource: CleanupSource {
         // Consecutive conversations stopped by something that is not about them.
         var stalled = 0
         var retried = Set<Int>()
+        // The conversation that needs a complete reading of its own.
+        var alone: Int?
 
-        /// Reads the next conversations again, then looks once at every process. Nil means it was canceled.
-        func readGroup(from index: Int) -> HistoryStore.CodexUnreadable? {
-            // `codex delete` takes seconds per conversation: a group would be stale before its second one.
-            let end = min(approved.count, index + (server == nil ? 1 : 64))
+        /// Repeats a read of Codex's index that failed: Codex can have it busy for a moment.
+        func patiently<T>(_ read: () -> Result<T, HistoryStore.CodexUnreadable>) -> Result<T, HistoryStore.CodexUnreadable> {
             var delays = retryDelays[...]
             while true {
-                switch CleanupTiming.measure("Codex recheck", { store.recheckCodex(approved[index..<end]) }) {
-                case let .success(items):
-                    group = (index..<end, items)
-                    // After the family read: a transcript opened during it must be seen.
-                    if ctx.liveUsage != nil { usage.refresh() }
-                    return nil
-                case let .failure(why):
-                    guard why == .index, !ctx.isCancelled(), patience > 0, let delay = delays.popFirst() else { return why }
-                    patience -= delay
-                    ctx.pause(delay)
-                }
+                let result = read()
+                guard case .failure(.index) = result, !ctx.isCancelled(), patience > 0, let delay = delays.popFirst() else { return result }
+                patience -= delay
+                ctx.deletionProgress?(.waiting(tx("Codex's list of conversations is busy. Trying again…",
+                                                  "La lista de conversaciones de Codex está ocupada. Reintentando…")))
+                ctx.pause(delay)
             }
         }
-        /// Codex's own deletion of one thread and the descendants it knows about.
-        func removeThread(_ id: String, _ command: ToolCommand) -> CodexDeletion {
+        /// Reads the next conversations again. Several go together only to read their transcripts at the same time:
+        /// what can change meanwhile is checked for each one right before its deletion.
+        func readGroup(from index: Int) -> HistoryStore.CodexUnreadable? {
+            // Large conversations take long to read again, so fewer of them go together.
+            var end = index + 1
+            var bytes = approved[index].estimate?.bytes ?? 0
+            while reduced != nil, alone != index, end < approved.count, end - index < 64 {
+                bytes += approved[end].estimate?.bytes ?? 0
+                if bytes > 256 << 20 { break }
+                end += 1
+            }
+            switch patiently({ CleanupTiming.measure("Codex recheck") { store.recheckCodex(approved[index..<end]) } }) {
+            case let .success(items):
+                group = (index..<end, items)
+                reduced?.readAgain()
+                return nil
+            case let .failure(why): return why
+            }
+        }
+        /// Looks again, right before deleting, at which threads Codex would delete with this one. A subagent it started
+        /// after the approval, or any activity in the index, is a change.
+        func familyIsUnchanged(_ id: String, _ item: HistoryItem) -> Result<Set<String>?, HistoryStore.CodexUnreadable> {
+            patiently { CleanupTiming.measure("Codex family") { store.codexFamily(id, of: item) } }
+        }
+        /// A new look at every process, for the files about to be deleted.
+        func use(_ paths: [String]) -> Use {
+            guard ctx.liveUsage != nil || codexIsRunning(ctx) else { return .closed }
+            processes.look()
+            return Self.use(paths, ctx, processes)
+        }
+        /// Codex's own deletion of one thread and the descendants it knows about. `folder` is set when Codex
+        /// needs to see nothing else.
+        func removeThread(_ id: String, _ command: ToolCommand, _ folder: String?, _ paths: [String]) -> CodexDeletion {
+            if let folder, let small = reduced {
+                let result = CleanupTiming.measure("Codex reduced deletion") { small.delete(id, in: folder, isCancelled: ctx.isCancelled) }
+                if result == .deleted || result == .inUse { return result }
+                if small.isLost {
+                    small.close()
+                    reduced = nil
+                    // Files still there: check the conversation again first. Files gone: let Codex finish its records.
+                    if paths.contains(where: { !HistoryStore.isGone($0) }) { return .lost }
+                }
+                // Whatever it could not do is for Codex with everything in sight to decide.
+            }
             if let running = server {
                 let result = CleanupTiming.measure("Codex server deletion") { running.delete(id, isCancelled: ctx.isCancelled) }
                 switch result {
@@ -282,7 +350,7 @@ struct AgentHistorySource: CleanupSource {
                     running.close()
                     // It can only have failed for a reason of its own. Try once more, then use the command.
                     restarts += 1
-                    server = result == .lost && restarts < 2 && !ctx.isCancelled() ? serverOpener(ctx).flatMap(store.codexServer) : nil
+                    server = result == .lost && restarts < 2 && !request.isCancelled() && !request.stopRequested() ? serverOpener(ctx).flatMap(store.codexServer) : nil
                     return result
                 }
             }
@@ -295,8 +363,7 @@ struct AgentHistorySource: CleanupSource {
         while index < approved.count {
             let item = approved[index]
             guard !ctx.isCancelled() else {
-                failed += approved.count - index
-                problems.append(canceled)
+                notRun = approved.count - index
                 for rest in approved[index...] { note(rest, "skipped", reason: canceled) }
                 break
             }
@@ -307,8 +374,12 @@ struct AgentHistorySource: CleanupSource {
             }
             switch item.operation {
             case let .removeItems(paths):
-                defer { index += 1 }
-                guard let fresh = store.recheckClaudeFiles(item) else {
+                let checked = store.recheckClaudeFiles(item)
+                // A canceled check is incomplete, which is not a change.
+                guard !ctx.isCancelled() else { continue }
+                finishing = true
+                defer { finishing = false; index += 1 }
+                guard let fresh = checked else {
                     skipped += 1
                     note(item, "kept", reason: changedOrInUse)
                     continue
@@ -319,7 +390,7 @@ struct AgentHistorySource: CleanupSource {
                 actionContext.allowProcessTermination = false
                 if ctx.liveUsage != nil {
                     actionContext.liveUsage = {
-                        guard sharedScopeMatches, let current = usage.fresh() else { return nil }
+                        guard sharedScopeMatches, let current = processes.look() else { return nil }
                         // Check the aggregate approval using the first conversation's own capture.
                         if !checkedSharedScope {
                             checkedSharedScope = true
@@ -344,6 +415,7 @@ struct AgentHistorySource: CleanupSource {
                 } else {
                     failed += 1
                     problems += issues
+                    lastFailure = issues.first
                     note(item, removed > 0 ? "partial" : "failed", freed: removed, reason: issues.joined(separator: "; "))
                 }
             case let .commands(approvedCommands):
@@ -357,23 +429,22 @@ struct AgentHistorySource: CleanupSource {
                 // subtree. Re-read that same family first: it must be exactly the approved one (one transcript
                 // per thread, so the same paths mean the same threads), and every member must still pass the
                 // activity, writer-lock, identity and transcript checks. Otherwise the whole family is kept.
-                // One read serves the conversations deleted in the next two seconds (see `SharedUsage`).
-                if group?.range.contains(index) != true || (ctx.liveUsage != nil && !usage.isFresh) || retried.contains(index) {
-                    if let why = readGroup(from: index) {
-                        guard !ctx.isCancelled() else { continue }
-                        // Nothing was learned about any conversation, so none of them "changed".
-                        let message = why == .tool
-                            ? tx("Codex's command could not be started. Check that Codex is installed and try again.",
-                                 "No se pudo iniciar el comando de Codex. Comprueba que Codex esté instalado y vuelve a intentarlo.")
-                            : tx("Codex's list of conversations could not be read. Quit Codex and try again.",
-                                 "No se pudo leer la lista de conversaciones de Codex. Cierra Codex y vuelve a intentarlo.")
-                        unread = approved.count - index
-                        problems.append(message + " " + tx("Conversations kept: ", "Conversaciones conservadas: ") + String(unread))
-                        keepRest(message)
-                        continue
-                    }
+                func stopReading(_ why: HistoryStore.CodexUnreadable) {
+                    // Nothing was learned about any conversation, so none of them "changed".
+                    indexUnreadable = why == .index
+                    let message = why == .tool
+                        ? tx("Codex's command could not be started.", "No se pudo iniciar el comando de Codex.")
+                        : tx("Codex's list of conversations could not be read.", "No se pudo leer la lista de conversaciones de Codex.")
+                    unread = approved.count - index
+                    unreadMessage = message
+                    problems.append(message + " " + tx("Conversations kept: ", "Conversaciones conservadas: ") + String(unread))
+                    keepRest(message)
+                }
+                if group?.range.contains(index) != true || retried.contains(index) {
+                    let why = readGroup(from: index)
                     // A canceled read is incomplete, which is not a change.
                     guard !ctx.isCancelled() else { continue }
+                    if let why { stopReading(why); continue }
                 }
                 guard let fresh = group?.items[id], filter.includes(fresh, now: ctx.now),
                       fresh.row.paths == item.paths, fresh.threadIDs.count == item.paths.count,
@@ -386,41 +457,65 @@ struct AgentHistorySource: CleanupSource {
                     index += 1
                     continue
                 }
+                switch familyIsUnchanged(id, fresh) {
+                case let .failure(why):
+                    if !ctx.isCancelled() { stopReading(why) }
+                    continue
+                case .success(nil):
+                    guard !ctx.isCancelled() else { continue }
+                    skipped += 1
+                    note(item, "kept", reason: changedOrInUse, threads: fresh.threadIDs)
+                    index += 1
+                    continue
+                case .success: break
+                }
                 // Codex (the app, its app-server or CLI workers) may stay open. A transcript of the family that any
                 // process holds open, or whose use cannot be checked, keeps the family.
-                if ctx.liveUsage != nil || codexIsRunning(ctx) {
-                    switch Self.use(fresh.row.paths, ctx, usage) {
-                    case .closed: break
-                    case .open:
-                        inUse += 1
-                        note(item, "kept", reason: isOpen, threads: fresh.threadIDs)
+                let state = use(fresh.row.paths)
+                guard !ctx.isCancelled() else { continue }
+                switch state {
+                case .closed: break
+                case .open:
+                    inUse += 1
+                    note(item, "kept", reason: isOpen, threads: fresh.threadIDs)
+                    index += 1
+                    continue
+                case .unknown:
+                    // Each one already had its repeated inspection. Three in a row are not about the conversations.
+                    stalled = ctx.liveUsage != nil && processes.last == nil ? stalled + 1 : 0
+                    if stalled >= 3 {
+                        unverified += approved.count - index
+                        keepRest(usageUnknown)
+                    } else {
+                        unverified += 1
+                        note(item, "kept", reason: usageUnknown, threads: fresh.threadIDs)
                         index += 1
-                        continue
-                    case .unknown:
-                        // Each one already had its repeated inspection. Three in a row are not about the conversations.
-                        stalled = ctx.liveUsage != nil && usage.current() == nil ? stalled + 1 : 0
-                        if stalled >= 3 {
-                            unverified += approved.count - index
-                            keepRest(usageUnknown)
-                        } else {
-                            unverified += 1
-                            note(item, "kept", reason: usageUnknown, threads: fresh.threadIDs)
-                            index += 1
-                        }
-                        continue
                     }
+                    continue
+                }
+                let folder = reduced?.folder(for: fresh)
+                if folder == nil, let range = group?.range, range.count > 1 {
+                    // The complete Codex takes seconds and other files matter to it: read this one again by itself.
+                    alone = index
+                    group = nil
+                    continue
                 }
                 // Last look at writer locks and file identities, right before Codex unlinks the files.
-                // Accepted residual: a descendant spawned, or a transcript opened only for reading, between the
-                // group's checks and Codex's own read is deleted with its family.
-                guard store.codexStillIdle(fresh) else {
+                // Accepted residual: a transcript opened only for reading in the milliseconds since the look at the
+                // processes. A thread that is written to, or that starts a subagent, has its writer lock.
+                let idle = store.codexStillIdle(fresh)
+                guard !ctx.isCancelled() else { continue }
+                guard idle else {
                     skipped += 1
                     note(item, "kept", reason: changedOrInUse, threads: fresh.threadIDs)
                     index += 1
                     continue
                 }
+                finishing = true
+                defer { finishing = false }
                 ctx.deletionProgress?(.phase(.deleting))
-                var outcome = removeThread(id, command)
+                let paths = fresh.members.map(\.path)
+                var outcome = removeThread(id, command, folder, paths)
                 func remaining() -> [(id: String, path: String)] { fresh.members.filter { !HistoryStore.isGone($0.path) } }
                 var left = remaining()
                 // The server stopped, or cannot do this, and nothing was deleted: check again and use what is left.
@@ -428,11 +523,20 @@ struct AgentHistorySource: CleanupSource {
                     continue
                 }
                 // Codex follows only the links in its own table. Older subagents name their parent just in their own
-                // record, so they outlive it. They are part of the approved family: delete each one the same way.
+                // record, so they outlive it. They are part of the approved family: delete each one the same way,
+                // after the same checks, because deleting the previous one can take seconds.
+                var openMembers = false
                 if !left.contains(where: { $0.id == id }) {
                     for member in left where !HistoryStore.isGone(member.path) {
-                        guard !ctx.isCancelled(), store.codexStillIdle(fresh, only: [member]) else { continue }
-                        let next = removeThread(member.id, command)
+                        guard case let .success(.some(threads)) = familyIsUnchanged(member.id, fresh) else { continue }
+                        let own = fresh.members.filter { threads.contains($0.id) }
+                        let state = use(own.map(\.path))
+                        openMembers = openMembers || state == .open
+                        guard state == .closed else { continue }
+                        let folder = reduced?.folder(for: fresh)
+                        guard store.codexStillIdle(fresh, only: own) else { continue }
+                        let next = removeThread(member.id, command, folder, own.map(\.path))
+                        openMembers = openMembers || next == .inUse
                         if outcome.succeeded { outcome = next }
                     }
                     left = remaining()
@@ -452,8 +556,12 @@ struct AgentHistorySource: CleanupSource {
                          threads: fresh.threadIDs, codexID: id, output: outcome.output)
                 } else if left.count < fresh.members.count {
                     partly += 1
-                    problems.append(codexLeftFiles)
-                    note(item, "partial", freed: removed, reason: codexLeftFiles, threads: fresh.threadIDs, codexID: id, output: outcome.output)
+                    // Codex did its part: Cala did not ask it for a subagent that is open.
+                    let reason = openMembers ? isOpen : codexLeftFiles
+                    if openMembers { partlyOpen += 1 }
+                    problems.append(openMembers ? tx("An agent of a deleted conversation is open and was kept.",
+                                                     "Se conservó un agente abierto de una conversación borrada.") : codexLeftFiles)
+                    note(item, "partial", freed: removed, reason: reason, threads: fresh.threadIDs, codexID: id, output: outcome.output)
                 } else if outcome == .inUse {
                     inUse += 1
                     note(item, "kept", reason: isOpen, threads: fresh.threadIDs)
@@ -461,10 +569,12 @@ struct AgentHistorySource: CleanupSource {
                     failed += 1
                     let problem = outcome.succeeded ? codexLeftFiles : codexFailed
                     problems.append(problem)
+                    lastFailure = problem
                     note(item, "failed", freed: removed, reason: problem, threads: fresh.threadIDs, codexID: id, output: outcome.output)
                     if stalled >= 3 {
                         // Codex itself is not answering. Waiting out its time limit for each one helps nobody.
                         index += 1
+                        codexStopped = true
                         failed += approved.count - index
                         keepRest(tx("Codex stopped answering.", "Codex dejó de responder."))
                         continue
@@ -477,16 +587,13 @@ struct AgentHistorySource: CleanupSource {
                 index += 1
             }
         }
-        if inUse > 0 {
-            problems.append(tx("Conversations kept because they are open: ", "Conversaciones conservadas por estar abiertas: ") + String(inUse))
-        }
-        if unverified > 0 {
-            problems.append(tx("Conversations kept because their use could not be checked: ",
-                               "Conversaciones conservadas porque no se pudo comprobar su uso: ") + String(unverified))
-        }
-        if skipped > 0 {
-            problems.append(tx("Conversations kept because they changed or are in use: ", "Conversaciones conservadas por cambios o uso: ") + String(skipped))
-        }
+        let inUseProblem = tx("Conversations kept because they are open: ", "Conversaciones conservadas por estar abiertas: ") + String(inUse)
+        if inUse > 0 { problems.append(inUseProblem) }
+        let unverifiedProblem = tx("Conversations kept because their use could not be checked: ",
+                               "Conversaciones conservadas porque no se pudo comprobar su uso: ") + String(unverified)
+        if unverified > 0 { problems.append(unverifiedProblem) }
+        let skippedProblem = tx("Conversations kept because they changed or are in use: ", "Conversaciones conservadas por cambios o uso: ") + String(skipped)
+        if skipped > 0 { problems.append(skippedProblem) }
         var warnings: [String] = []
         if cliErrors > 0 {
             // The files are gone, but Codex reported an error: its own index may still list the conversation.
@@ -495,16 +602,42 @@ struct AgentHistorySource: CleanupSource {
         }
         let keptUntouched = skipped + inUse + unverified + unread
         let keptWhole = keptUntouched + failed
-        var keptLabels = keptWhole > 0 ? [Self.conversations(keptWhole)] : []
-        if partly > 0 {
-            keptLabels.append(partly == 1 ? tx("files of 1 conversation", "archivos de 1 conversación")
-                                          : tx("files of \(partly) conversations", "archivos de \(partly) conversaciones"))
+        let closeOpen = tx("Close the conversations that are open and scan again.",
+                           "Cierra las conversaciones que estén abiertas y vuelve a analizar.")
+        let quitCodex = tx("Quit Codex and scan again.", "Cierra Codex y vuelve a analizar.")
+        // Each cause with its reason and what to do about it. The step shown is that of the most conversations.
+        let causes: [(count: Int, problem: String?, label: String, step: String)] = [
+            (unread, problems.first { $0.hasPrefix(unreadMessage) }, Self.conversations(unread) + (indexUnreadable
+                ? tx(": Codex's list could not be read", ": no se pudo leer la lista de Codex")
+                : tx(": Codex could not be started", ": no se pudo iniciar Codex")),
+             indexUnreadable ? quitCodex : tx("Check that Codex is installed and scan again.",
+                                              "Comprueba que Codex esté instalado y vuelve a analizar.")),
+            (failed, lastFailure, Self.conversations(failed) + (codexStopped ? tx(": Codex stopped answering", ": Codex dejó de responder")
+                                                                : tx(": not deleted", ": sin borrar")),
+             usesCodex ? quitCodex : problems.contains { $0.contains(CleanupFS.foreignFilesMessage) }
+                ? CleanupNextStep.otherAccount.text : CleanupNextStep.scanAgain.text),
+            (partly - partlyOpen, codexLeftFiles, Self.files(partly - partlyOpen) + tx(": Codex left them in place", ": Codex los conservó"), quitCodex),
+            (partlyOpen, nil, Self.files(partlyOpen) + tx(": still open", ": siguen abiertos"), closeOpen),
+            (inUse, inUseProblem, Self.conversations(inUse) + tx(": with open files", ": con archivos abiertos"),
+             closeOpen),
+            (unverified, unverifiedProblem, Self.conversations(unverified) + tx(": use could not be checked", ": no se pudo comprobar el uso"),
+             tx("Scan again in a moment.", "Vuelve a analizar en un momento.")),
+            (skipped, skippedProblem, Self.conversations(skipped) + tx(": changed or in use", ": con cambios o en uso"), CleanupNextStep.scanAgain.text),
+        ].filter { $0.count > 0 }
+        let most = causes.map(\.count).max() ?? 0
+        let main = causes.first { $0.count == most }
+        // The first problem is the one shown with the row.
+        if let problem = main?.problem, let index = problems.firstIndex(of: problem) { problems.insert(problems.remove(at: index), at: 0) }
+        let nextStep = notRun > most ? tx("Scan again to delete the rest.", "Vuelve a analizar para borrar el resto.") : main?.step
+        let anyDeleted = deleted + partly > 0 || freed > 0
+        var partial: CleanupPartialDeletion?
+        if notRun > 0 || (anyDeleted && !causes.isEmpty) {
+            partial = CleanupPartialDeletion(
+                deletedFolders: anyDeleted ? [Self.conversations(deleted + partly) + " (" + diskBytes(freed) + ")"] : [],
+                keptFolders: causes.map(\.label), notRun: notRun > 0 ? Self.conversations(notRun) : nil)
         }
-        let partial = (deleted + partly > 0 || freed > 0) && !keptLabels.isEmpty ? CleanupPartialDeletion(
-            deletedFolders: [Self.conversations(deleted + partly) + " (" + diskBytes(freed) + ")"],
-            keptFolders: keptLabels) : nil
-        return .init(rowID: row.id, done: problems.isEmpty, problems: problems, freedBytes: freed,
-                     skippedItems: keptWhole + partly,
+        return .init(rowID: row.id, done: problems.isEmpty && notRun == 0, problems: problems, freedBytes: freed,
+                     skippedItems: keptWhole + partly, nextStep: nextStep,
                      deletionWasBlocked: failed == 0 && partly == 0 && keptUntouched > 0,
                      partialDeletion: partial, warnings: warnings)
     }
@@ -519,6 +652,10 @@ struct AgentHistorySource: CleanupSource {
         openCodexServer ?? (ctx.runner is ToolProcess ? CodexAppServer.open : nil)
     }
 
+    private func reducedOpener(_ ctx: CleanupContext) -> OpenCodexServer? {
+        openReducedServer ?? (openCodexServer == nil && ctx.runner is ToolProcess ? CodexAppServer.openReduced : nil)
+    }
+
     private func isCodexItem(_ item: CleanupRow) -> Bool {
         if case .commands = item.operation { return true }
         return false
@@ -529,13 +666,18 @@ struct AgentHistorySource: CleanupSource {
                    : tx("\(count) conversations", "\(count) conversaciones")
     }
 
+    private static func files(_ conversations: Int) -> String {
+        conversations == 1 ? tx("files of 1 conversation", "archivos de 1 conversación")
+                           : tx("files of \(conversations) conversations", "archivos de \(conversations) conversaciones")
+    }
+
     private enum Use { case closed, open, unknown }
 
     /// Whether any process has a file of one conversation open.
-    private static func use(_ paths: [String], _ ctx: CleanupContext, _ usage: SharedUsage) -> Use {
+    private static func use(_ paths: [String], _ ctx: CleanupContext, _ processes: ProcessLook) -> Use {
         guard !paths.isEmpty else { return .unknown }
         if ctx.liveUsage != nil {
-            guard let users = ctx.processUsers(for: paths, capture: usage.current) else { return .unknown }
+            guard let users = ctx.processUsers(for: paths, capture: { processes.last }) else { return .unknown }
             if users.contains(where: { !$0.isUncertain }) { return .open }
             return users.isEmpty ? .closed : .unknown
         }
@@ -547,43 +689,27 @@ struct AgentHistorySource: CleanupSource {
         return open ? .open : .closed
     }
 
-    /// One look at every process, shared by the conversations deleted in the next two seconds, as cache
-    /// cleanup already does. What can change in that time is checked again for each conversation just before
-    /// deleting it: file identity (with size and dates), Codex's writer locks and Claude Code's session files.
-    /// Codex itself also refuses to delete a conversation another process is writing.
-    private final class SharedUsage {
-        static let lifetime: TimeInterval = 2
+    /// Looks at every process. Each deletion has its own look, never one taken for another.
+    private final class ProcessLook {
         private let capture: () -> WorktreeProcessUsage?
         private let pause: (TimeInterval) -> Void
-        private var last: (usage: WorktreeProcessUsage, taken: TimeInterval)?
+        /// The latest look. Nil when it failed.
+        private(set) var last: WorktreeProcessUsage?
 
         init(_ ctx: CleanupContext) {
             capture = ctx.liveUsage ?? { nil }
             pause = ctx.pause
         }
 
-        var isFresh: Bool { last.map { ProcessInfo.processInfo.systemUptime - $0.taken < Self.lifetime } ?? false }
-
-        func refresh() {
+        @discardableResult func look() -> WorktreeProcessUsage? {
             last = nil
             // A process that is starting or exiting can make one inspection fail. Repeat it once; a second
-            // failure keeps the conversation. A failed inspection is never shared.
-            for attempt in 0..<2 {
+            // failure keeps the conversation.
+            for attempt in 0..<2 where last == nil {
                 if attempt > 0 { pause(0.25) }
-                let taken = ProcessInfo.processInfo.systemUptime
-                if let usage = capture(), !usage.ownInspectionFailed {
-                    last = (usage, taken)
-                    return
-                }
+                if let usage = capture(), !usage.ownInspectionFailed { last = usage }
             }
-        }
-
-        /// The last good look, however long the checks after it took. Nil if there is none.
-        func current() -> WorktreeProcessUsage? { last?.usage }
-
-        func fresh() -> WorktreeProcessUsage? {
-            if !isFresh { refresh() }
-            return current()
+            return last
         }
     }
 }
@@ -619,8 +745,9 @@ final class CleanupTranscriptIndex: @unchecked Sendable {
         }
     }
 
-    /// 2: Claude records with a message and no time count as written when the file was.
-    private static let reader = 2
+    /// 3: Claude records with a message and no time count as written when the file was or when the message before
+    /// them was, whichever is later.
+    private static let reader = 3
 
     private final class Reference {
         weak var index: CleanupTranscriptIndex?
@@ -755,8 +882,13 @@ private final class HistoryStore {
     }
     private var codexTool: String?
     private var indexColumns = [String: Set<String>]()
+    private var storesWithEdges = Set<String>()
     private let transcripts: CleanupTranscriptIndex?
     private let previewDevice: dev_t?
+    /// Whether a transcript read once is not read again while its file is the same, down to its change time.
+    var keepsReadTranscripts = false
+    private var readTranscripts = [String: (version: CleanupPreviewCache.Version, summary: CleanupTranscriptIndex.Summary)]()
+    private let readLock = NSLock()
 
     init(_ ctx: CleanupContext, useIndex: Bool = true) {
         self.ctx = ctx
@@ -924,6 +1056,21 @@ private final class HistoryStore {
         })
     }
 
+    /// The threads that Codex's index has now under `root`, when they are the approved ones and nothing about them
+    /// changed. The root of the item needs all of them; a subagent that outlived it, some.
+    func codexFamily(_ root: String, of item: HistoryItem) -> Result<Set<String>?, CodexUnreadable> {
+        guard let threads = threadStates([root], onlyRoots: root == item.members.first?.id)?[root, default: []] else { return .failure(.index) }
+        let approved = Dictionary(item.indexed.map { ($0.id, $0) }) { first, _ in first }
+        guard !threads.isEmpty, root != item.members.first?.id || threads.count == approved.count,
+              threads.allSatisfy({ thread in
+                  approved[thread.id].map {
+                      $0.updated_at == thread.updated_at && $0.archived == thread.archived && $0.rollout_path == thread.rollout_path
+                          && $0.path_count == thread.path_count && $0.cwd == thread.cwd
+                  } == true
+              }) else { return .success(nil) }
+        return .success(Set(threads.map(\.id)))
+    }
+
     func codexID(_ row: CleanupRow) -> String? { row.paths.first.flatMap(rolloutID) }
 
     /// Writer locks and file identities, read again immediately before Codex deletes a conversation.
@@ -949,6 +1096,13 @@ private final class HistoryStore {
     func codexServer(_ open: AgentHistorySource.OpenCodexServer) -> CodexThreadDeleting? {
         guard let codex, let tool = verifiedCodex() else { return nil }
         return open(tool, toolEnvironment, codex, ctx.isCancelled)
+    }
+
+    /// Nil unless `server` is a Codex whose deletion is known in detail. Any other one does all the work itself.
+    func reducedCodex(_ server: CodexThreadDeleting, _ open: AgentHistorySource.OpenCodexServer?) -> CodexReducedHome? {
+        guard let codex, let open, let tool = verifiedCodex(), let version = server.version,
+              CodexReducedHome.knownVersions.contains(version) else { return nil }
+        return CodexReducedHome(codex: codex, version: version, tool: tool, environment: toolEnvironment, open: open, ctx: ctx)
     }
 
     /// Last update per thread in Codex's own session index. Absent file: empty. Unreadable or malformed: nil.
@@ -1156,7 +1310,12 @@ private final class HistoryStore {
                 return ctx.isCancelled() ? nil : summary
             }
         }
-        return read()
+        guard keepsReadTranscripts else { return read() }
+        let version = CleanupPreviewCache.Version(info)
+        if let known = readLock.withLock({ readTranscripts[path] }), known.version == version { return known.summary }
+        let summary = read()
+        if summary.activity != nil { readLock.withLock { readTranscripts[path] = (version, summary) } }
+        return summary
     }
 
     private static let transcriptTailLimit = 8 * 1024 * 1024
@@ -1261,6 +1420,7 @@ private final class HistoryStore {
 
     private func timestamp(in data: Data, startIsBoundary: Bool, codex: Bool, written: Date, newest: Bool = false) throws -> Date? {
         var latest: Date?
+        var undated = false
         var end = data.endIndex
         while end > data.startIndex {
             let newline = data[..<end].lastIndex(of: 10)
@@ -1280,16 +1440,20 @@ private final class HistoryStore {
             guard codex ? codexMessage : (["user", "assistant", "system"].contains(type ?? "") || record["message"] != nil) else {
                 continue
             }
-            let date: Date
+            var date: Date
             if let value = record["timestamp"] as? String, let parsed = TranscriptDates.parse(value) { date = parsed }
             else if !codex, record["timestamp"] == nil, !["user", "assistant", "system"].contains(type ?? "") {
-                // Claude Code also stores copies of messages without a time ("api-request-blob").
-                // They were written no later than the file, so its date is the safe one to use.
-                date = written
+                // Claude Code also stores copies of messages without a time ("api-request-blob"). The file's date can
+                // be older than the messages before the copy, so go on to the first one with its own date.
+                undated = true
+                continue
             } else { throw CocoaError(.fileReadCorruptFile) }
+            if undated { date = max(date, written) }
             if !newest { return date }
             latest = max(latest ?? date, date)
         }
+        // A copy after or between the messages, or a transcript with nothing else.
+        if undated, newest || startIsBoundary { return max(latest ?? written, written) }
         return latest
     }
 
@@ -1360,7 +1524,7 @@ private final class HistoryStore {
     /// Read the index once per discovery, with the live WAL visible. Execution
     /// restricts the same query to the approved roots and their descendants.
     /// Never writes to Codex's files. Nil means the index could not be read, not that it is empty.
-    func threadStates(_ ids: [String]? = nil) -> [String: [CodexCleanupThread]]? {
+    func threadStates(_ ids: [String]? = nil, onlyRoots: Bool = true) -> [String: [CodexCleanupThread]]? {
         guard let codex, let files = names(codex) else { return nil }
         let stores = files.filter { $0.range(of: #"^state_[0-9]+\.sqlite$"#, options: .regularExpression) != nil }
         guard let latest = stores.max(by: { $0.compare($1, options: .numeric) == .orderedAscending }) else { return nil }
@@ -1418,10 +1582,13 @@ private final class HistoryStore {
             guard let columns = query("SELECT name FROM pragma_table_info('threads')") else { return nil }
             indexColumns[db] = Set(columns.split(separator: "\n").map(String.init))
         }
-        guard let columns = indexColumns[db], columns.isSuperset(of: ["id", "updated_at", "rollout_path"]),
-              let tables = query("SELECT name FROM sqlite_master WHERE name='thread_spawn_edges'") else { return nil }
+        if !storesWithEdges.contains(db) {
+            guard let tables = query("SELECT name FROM sqlite_master WHERE name='thread_spawn_edges'") else { return nil }
+            if !tables.isEmpty { storesWithEdges.insert(db) }
+        }
+        guard let columns = indexColumns[db], columns.isSuperset(of: ["id", "updated_at", "rollout_path"]) else { return nil }
         var edges: [String] = []
-        if !tables.isEmpty {
+        if storesWithEdges.contains(db) {
             edges.append("SELECT parent_thread_id, child_thread_id FROM thread_spawn_edges")
         }
         if columns.contains("source") {
@@ -1453,7 +1620,7 @@ private final class HistoryStore {
             ),
             family(root, member) AS (
                 -- A subagent whose parent is gone is a conversation of its own. Nothing else would ever delete it.
-                SELECT id, id FROM threads WHERE id NOT IN (SELECT child FROM parents WHERE known)
+                SELECT id, id FROM threads WHERE \(onlyRoots ? "id NOT IN (SELECT child FROM parents WHERE known)" : "1")
                     \(limit)
                 UNION
                 SELECT family.root, edges.child FROM family JOIN edges ON edges.parent=family.member
@@ -1535,6 +1702,10 @@ private final class HistoryStore {
         history.allocated = allocated
         history.threadIDs = threads.map(\.id)
         history.members = threads.compactMap { thread in files[thread.id]?.first.map { (thread.id, $0) } }
+        history.indexed = threads
+        history.archiveAgrees = history.members.count == threads.count && zip(threads, history.members).allSatisfy {
+            ($0.archived == 1) == $1.path.hasPrefix(codex + "/archived_sessions/")
+        }
         return history
     }
 }
@@ -1572,12 +1743,304 @@ enum CodexDeletion: Equatable {
 }
 
 protocol CodexThreadDeleting: AnyObject {
+    /// Codex's own version. Nil when it did not say.
+    var version: String? { get }
     func delete(_ id: String, isCancelled: () -> Bool) -> CodexDeletion
     func close()
 }
 
+extension CodexThreadDeleting {
+    var version: String? { nil }
+}
+
+/// The same Codex, looking at one folder of transcripts instead of all of them.
+///
+/// Before deleting, Codex reads the start of every transcript, twice, for three things: every file of the thread,
+/// forks whose history continues from it, and threads attached to it. With thousands of transcripts that takes
+/// seconds per deletion. Cala reads the same once, keeps it up to date, and for a family with none of those outside
+/// its own files asks Codex to delete it from a temporary home where `sessions` is a link to its folder. The databases,
+/// writer locks and settings are the real ones, so Codex does all the deleting, in its own order, with its own checks.
+/// Anything else, and any version of Codex not read and tested in detail, goes through the complete home.
+fileprivate final class CodexReducedHome {
+    /// Add a version only after comparing its deletion code and its results on a copy (docs/cleanup-deletion-review.md).
+    static let knownVersions: Set<String> = ["0.180.0"]
+
+    private let codex: String
+    private let home: String
+    private let server: CodexThreadDeleting
+    private let references: CodexReferences
+    private var referencesAreComplete = false
+    private var namedThreads: (version: CleanupPreviewCache.Version?, text: String)?
+    private(set) var isLost = false
+
+    init?(codex: String, version: String, tool: String, environment: [String: String],
+          open: AgentHistorySource.OpenCodexServer, ctx: CleanupContext) {
+        guard Self.supports(codex), let folder = ToolProcess.makeWorkingDirectory() else { return nil }
+        let home = WorktreeCleanupCore.realPath(folder)
+        var links = [(codex + "/thread-writer-locks", home + "/thread-writer-locks")]
+        var info = stat()
+        if lstat(codex + "/config.toml", &info) == 0 { links.append((codex + "/config.toml", home + "/config.toml")) }
+        var environment = environment
+        environment["CODEX_HOME"] = home
+        environment["CODEX_SQLITE_HOME"] = environment["CODEX_SQLITE_HOME"] ?? codex
+        guard links.allSatisfy({ symlink($0.0, $0.1) == 0 }), let server = open(tool, environment, home, ctx.isCancelled) else {
+            try? FileManager.default.removeItem(atPath: home)
+            return nil
+        }
+        self.codex = codex
+        self.home = home
+        self.server = server
+        references = CodexReferences(codex)
+        if server.version != version { close(); return nil }
+    }
+
+    /// Settings and data that Codex looks for next to `sessions`, and that this home does not have.
+    private static func supports(_ codex: String) -> Bool {
+        var info = stat()
+        return lstat(codex + "/thread-writer-locks", &info) == 0 && info.st_mode & S_IFMT == S_IFDIR
+            && ["rollout-images", "managed_config.toml"].allSatisfy { lstat(codex + "/" + $0, &info) != 0 && errno == ENOENT }
+    }
+
+    /// With each group of conversations: every transcript that is new or changed.
+    func readAgain() {
+        referencesAreComplete = CleanupTiming.measure("Codex references") { references.update() }
+        namedThreads = nil
+    }
+
+    /// The folder that has everything Codex needs to see to delete this family. Nil when that is not certain.
+    func folder(for item: HistoryItem) -> String? {
+        guard referencesAreComplete, item.archiveAgrees, Self.supports(codex), hasNoName(item.members.map(\.id)) else { return nil }
+        // Transcripts created since the group was read. After this, the time left until Codex unlinks the files is
+        // shorter than the one between Codex's own reading of every transcript and that same moment.
+        referencesAreComplete = CleanupTiming.measure("Codex new references") { references.addNew() }
+        guard referencesAreComplete, references.areInside(item.members) else { return nil }
+        let folders = Set(item.members.map { ($0.path as NSString).deletingLastPathComponent })
+        guard var common = folders.first else { return nil }
+        while !folders.allSatisfy({ $0 == common || $0.hasPrefix(common + "/") }) { common = (common as NSString).deletingLastPathComponent }
+        let root = common.dropFirst(codex.count + 1).split(separator: "/").first
+        return common.hasPrefix(codex + "/") && (root == "sessions" || root == "archived_sessions") ? common : nil
+    }
+
+    /// Codex also removes a thread's name from its session index, which is replaced rather than edited.
+    private func hasNoName(_ ids: [String]) -> Bool {
+        let path = codex + "/session_index.jsonl"
+        let version = CleanupPreviewCache.Version.read(path)
+        if version == nil, errno != ENOENT { return false }
+        if namedThreads == nil || namedThreads?.version != version {
+            guard let text = version == nil ? "" : try? String(contentsOfFile: path, encoding: .utf8) else { return false }
+            namedThreads = (version, text.lowercased())
+        }
+        return !ids.contains { namedThreads?.text.contains($0.lowercased()) != false }
+    }
+
+    func delete(_ id: String, in folder: String, isCancelled: () -> Bool) -> CodexDeletion {
+        // Archived threads are in their own folder, and Codex tells them apart by it.
+        let archived = folder == codex + "/archived_sessions" || folder.hasPrefix(codex + "/archived_sessions/")
+        let link = home + (archived ? "/archived_sessions" : "/sessions")
+        let other = home + (archived ? "/sessions" : "/archived_sessions")
+        let next = home + "/next"
+        unlink(next)
+        guard unlink(other) == 0 || errno == ENOENT, symlink(folder, next) == 0, rename(next, link) == 0,
+              WorktreeCleanupCore.realPath(link) == folder else { return .refused(nil) }
+        let result = server.delete(id, isCancelled: isCancelled)
+        if result == .lost || result == .unsupported { isLost = true }
+        return result
+    }
+
+    func close() {
+        server.close()
+        // Only links and the files Codex creates in any new home. Removing a link never touches what it points to.
+        try? FileManager.default.removeItem(atPath: home)
+    }
+}
+
+/// What the first record of every transcript says about other threads, as Codex's own scan reads it
+/// (`RolloutReferenceIndex`). Where the two could differ, this one sees more.
+fileprivate final class CodexReferences {
+    private struct Header {
+        var thread: String?
+        var historyBase: String?
+        var attachedTo: String?
+        /// Has every field without which Codex would not recognize the record.
+        var isComplete = false
+    }
+    private struct Entry {
+        let version: CleanupPreviewCache.Version
+        /// Thread and transcript named by the file. A reverted thread has more than one transcript.
+        let named: (thread: String, rollout: String)?
+        let header: Header
+    }
+
+    private let codex: String
+    private var entries = [String: Entry]()
+
+    init(_ codex: String) { self.codex = codex }
+
+    /// Reads what is new or changed. False if anything could not be read: then nothing can be ruled out.
+    func update() -> Bool {
+        guard let paths = list() else { return false }
+        entries = entries.filter { paths.contains($0.key) }
+        var pending = [String]()
+        for path in paths {
+            let version = CleanupPreviewCache.Version.read(path)
+            // Deleted or compressed meanwhile. Its other form is new, and is seen before the next deletion.
+            if version == nil, errno == ENOENT { entries[path] = nil } else if version == nil || entries[path]?.version != version { pending.append(path) }
+        }
+        return read(pending)
+    }
+
+    /// Only names, which takes milliseconds: a new fork is a new file.
+    func addNew() -> Bool {
+        guard let paths = list() else { return false }
+        return read(paths.filter { entries[$0] == nil })
+    }
+
+    /// Whether these are all the transcripts of their threads, and nothing outside them needs any.
+    func areInside(_ members: [(id: String, path: String)]) -> Bool {
+        let ids = Set(members.map(\.id)), paths = Dictionary(members.map { ($0.path, $0.id) }) { first, _ in first }
+        guard members.count == paths.count, ids.count == paths.count else { return false }
+        var found = 0
+        for (path, entry) in entries {
+            if let id = paths[path] {
+                guard entry.header.isComplete, entry.header.thread == id, entry.named?.thread == id, entry.named?.rollout == id else { return false }
+                found += 1
+            } else if [entry.header.thread, entry.header.historyBase, entry.header.attachedTo, entry.named?.thread, entry.named?.rollout]
+                .contains(where: { $0.map(ids.contains) == true }) { return false }
+        }
+        return found == paths.count
+    }
+
+    /// Every transcript, in the folders Codex goes through and without following links, as it does.
+    private func list() -> Set<String>? {
+        var result = Set<String>()
+        var folders = [codex + "/sessions", codex + "/archived_sessions"]
+        while let folder = folders.popLast() {
+            let fd = open(folder, O_RDONLY | O_DIRECTORY | O_NOFOLLOW_ANY | O_CLOEXEC)
+            guard fd >= 0 else {
+                if errno == ENOENT { continue }
+                return nil
+            }
+            guard let stream = fdopendir(fd) else { Darwin.close(fd); return nil }
+            defer { closedir(stream) }
+            while true {
+                errno = 0
+                guard let entry = readdir(stream) else {
+                    if errno != 0 { return nil }
+                    break
+                }
+                guard let name = withUnsafeBytes(of: entry.pointee.d_name, {
+                    String(validatingUTF8: $0.baseAddress!.assumingMemoryBound(to: CChar.self))
+                }) else { return nil }
+                switch Int32(entry.pointee.d_type) {
+                case DT_DIR where name != "." && name != "..": folders.append(folder + "/" + name)
+                case DT_REG where name.hasPrefix("rollout-") && (name.hasSuffix(".jsonl") || name.hasSuffix(".jsonl.zst")):
+                    result.insert(folder + "/" + name)
+                case DT_UNKNOWN: return nil
+                default: continue
+                }
+            }
+        }
+        return result
+    }
+
+    private func read(_ paths: [String]) -> Bool {
+        guard !paths.isEmpty else { return true }
+        let lock = NSLock()
+        var complete = true
+        let workers = min(CleanupLimits.progressiveWorkers, paths.count)
+        DispatchQueue.concurrentPerform(iterations: workers) { worker in
+            for offset in stride(from: worker, to: paths.count, by: workers) {
+                let path = paths[offset]
+                guard let version = CleanupPreviewCache.Version.read(path) else {
+                    if errno != ENOENT { lock.withLock { complete = false } }
+                    continue
+                }
+                if let header = Self.header(path, version) {
+                    let entry = Entry(version: version, named: Self.ids(path), header: header)
+                    lock.withLock { entries[path] = entry }
+                } else {
+                    var info = stat()
+                    // Codex deletes and compresses transcripts at any time.
+                    let gone = lstat(path, &info) != 0 && errno == ENOENT
+                    lock.withLock {
+                        entries[path] = nil
+                        if !gone { complete = false }
+                    }
+                }
+            }
+        }
+        return complete
+    }
+
+    /// `rollout-2026-12-25T10-20-30-<thread>[_<transcript>].jsonl[.zst]`
+    private static func ids(_ path: String) -> (thread: String, rollout: String)? {
+        var name = Substring((path as NSString).lastPathComponent)
+        if name.hasSuffix(".zst") { name = name.dropLast(4) }
+        guard name.hasPrefix("rollout-"), name.hasSuffix(".jsonl") else { return nil }
+        name = name.dropFirst(8).dropLast(6)
+        guard name.count > 20, name.dropFirst(19).first == "-" else { return nil }
+        let ids = name.dropFirst(20).split(separator: "_", maxSplits: 1, omittingEmptySubsequences: false).map { $0.lowercased() }
+        guard let thread = ids.first, let rollout = ids.last, ids.allSatisfy({ $0.count == 36 && UUID(uuidString: $0) != nil }) else { return nil }
+        return (thread, rollout)
+    }
+
+    /// The first `session_meta` record. Nil when it cannot be known.
+    private static func header(_ path: String, _ version: CleanupPreviewCache.Version) -> Header? {
+        let fd = open(path, O_RDONLY | O_NOFOLLOW_ANY | O_CLOEXEC)
+        guard fd >= 0 else { return nil }
+        let handle = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        let next: () throws -> Data?
+        if path.hasSuffix(".zst") {
+            #if SWIFT_PACKAGE
+            let reader = ZstdReader(handle: handle, limits: .init(inputChunk: 32 * 1024))
+            next = { reader.finished ? nil : try reader.read(upTo: 64 * 1024) }
+            #else
+            // The standalone cleanup smoke check does not link Cala's Zstd reader.
+            return nil
+            #endif
+        } else {
+            next = { try handle.read(upToCount: 64 * 1024).flatMap { $0.isEmpty ? nil : $0 } }
+        }
+        var pending = Data(), seen = 0
+        do {
+            while let chunk = try next() {
+                pending.append(chunk)
+                seen += chunk.count
+                while let end = pending.firstIndex(of: 10) {
+                    let record = (try? JSONSerialization.jsonObject(with: pending[..<end])) as? [String: Any]
+                    if let record, record["type"] as? String == "session_meta" { return parse(record) }
+                    pending = Data(pending[(end + 1)...])
+                }
+                if seen > 32 << 20 { return nil }
+            }
+        } catch { return nil }
+        // Codex ignores a transcript without that record. One being created may not have it yet.
+        return Date().timeIntervalSince1970 - Double(version.modifiedSeconds) > 3600 ? Header() : nil
+    }
+
+    private static func parse(_ record: [String: Any]) -> Header? {
+        guard let fields = record["payload"] as? [String: Any], let thread = fields["id"] as? String else { return nil }
+        var header = Header(thread: thread.lowercased())
+        if let base = fields["history_base"], !(base is NSNull) {
+            guard let id = (base as? [String: Any])?["thread_id"] as? String else { return nil }
+            header.historyBase = id.lowercased()
+        }
+        if let attached = fields["attached_thread"], !(attached is NSNull) {
+            guard let attached = attached as? Bool else { return nil }
+            if attached {
+                guard let parent = fields["forked_from_id"] as? String else { return nil }
+                header.attachedTo = parent.lowercased()
+            }
+        }
+        header.isComplete = record["timestamp"] is String
+            && ["session_id", "timestamp", "cwd", "originator", "cli_version"].allSatisfy { fields[$0] is String }
+        return header
+    }
+}
+
 /// Codex's app server (`codex app-server`, JSON lines over its standard input and output) and its `thread/delete`
-/// request. `codex delete` starts this same server for each conversation, and nearly all of its time is that start.
+/// request. `codex delete` starts this same server for each conversation. Starting takes about 0.1 s: nearly all the
+/// time of a deletion is Codex reading the start of every transcript twice (see `CodexReducedHome`).
 final class CodexAppServer: CodexThreadDeleting {
     private enum Reply {
         case result([String: Any])
@@ -1593,6 +2056,7 @@ final class CodexAppServer: CodexThreadDeleting {
     private var buffer = Data()
     private var lastID = 0
     private var closed = false
+    private(set) var version: String?
 
     /// Nil when this Codex has no app server, or it did not start for the expected folder.
     static func open(_ executable: String, _ environment: [String: String], _ codexHome: String,
@@ -1600,8 +2064,16 @@ final class CodexAppServer: CodexThreadDeleting {
         CodexAppServer(executable, environment, codexHome: codexHome, isCancelled: isCancelled)
     }
 
-    init?(_ executable: String, _ environment: [String: String], codexHome: String, timeout: TimeInterval = 60,
-          isCancelled: () -> Bool) {
+    /// Without Codex's background jobs over the transcripts, which are for the complete folder.
+    static func openReduced(_ executable: String, _ environment: [String: String], _ codexHome: String,
+                            _ isCancelled: () -> Bool) -> CodexThreadDeleting? {
+        CodexAppServer(executable, environment, codexHome: codexHome,
+                       options: ["-c", "features.local_thread_store_compression=false",
+                                 "-c", "features.background_paginated_rollout_migration=false"], isCancelled: isCancelled)
+    }
+
+    init?(_ executable: String, _ environment: [String: String], codexHome: String, options: [String] = [],
+          timeout: TimeInterval = 60, isCancelled: () -> Bool) {
         let stdin = Pipe(), stdout = Pipe()
         pipes = [stdin, stdout]
         input = stdin.fileHandleForWriting.fileDescriptor
@@ -1611,7 +2083,7 @@ final class CodexAppServer: CodexThreadDeleting {
         guard fcntl(input, F_SETNOSIGPIPE, 1) == 0, fcntl(input, F_SETFL, O_NONBLOCK) == 0,
               fcntl(output, F_SETFL, O_NONBLOCK) == 0 else { return nil }
         process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = ["app-server"]
+        process.arguments = ["app-server"] + options
         process.environment = environment
         process.currentDirectoryURL = URL(fileURLWithPath: "/")
         process.standardInput = stdin
@@ -1627,6 +2099,10 @@ final class CodexAppServer: CodexThreadDeleting {
               send(["method": "initialized"]) else {
             close()
             return nil
+        }
+        // "cala/0.180.0 (Mac OS ...": the name given above, then Codex's version.
+        if let agent = server["userAgent"] as? String, agent.hasPrefix("cala/") {
+            version = agent.dropFirst(5).split(separator: " ").first.map(String.init)
         }
     }
 

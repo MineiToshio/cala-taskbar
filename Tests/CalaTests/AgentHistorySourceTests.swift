@@ -292,13 +292,13 @@ final class AgentHistorySourceTests: XCTestCase {
     }
 
     /// Runs one conversation row inside a cleanup-history run and returns the `item` record written for it.
-    private func historyItem(_ selection: CleanupRow, ctx: CleanupContext) throws -> (result: CleanupRunResult, item: [String: Any]) {
+    private func historyItem(_ selection: CleanupRow, ctx: CleanupContext, source: AgentHistorySource? = nil) throws -> (result: CleanupRunResult, item: [String: Any]) {
         let directory = FileManager.default.temporaryDirectory.appendingPathComponent("cala-history-" + UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: directory) }
         let history = CleanupHistory(directory: directory)
         let run = history.beginRun(.init(appVersion: "t", appBuild: "1", account: "tester", tab: "all"))
         run.beginItem(selection.historyInfo)
-        let result = source.perform(selection, ctx)
+        let result = (source ?? self.source).perform(selection, ctx)
         run.finishItem(result: result.done ? "deleted" : "partial", freedBytes: result.freedBytes ?? 0, reason: result.problems.first)
         run.end(measuredFreedBytes: nil, canceled: false)
         history.flush()
@@ -574,7 +574,7 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertEqual(try codexRow(.allExceptOpen, source.discover(context())).paths, [unrelatedPath])
     }
 
-    func testPrivateConversationDeletionSharesOneRecentCapture() throws {
+    func testPrivateConversationDeletionCapturesOncePerItem() throws {
         let single = try write(transcript(uuid()), message(50))
         let withCompanion = uuid()
         let transcriptWithCompanion = try write(transcript(withCompanion), message(50))
@@ -594,8 +594,7 @@ final class AgentHistorySourceTests: XCTestCase {
         }
         let result = try XCTUnwrap(engine.perform([selection], ctx).first)
         XCTAssertTrue(result.done, result.problems.joined(separator: "\n"))
-        // Taken before the first deletion and reused for two seconds.
-        XCTAssertEqual(presentAtCapture, [Set(selection.paths)])
+        XCTAssertEqual(presentAtCapture, [Set(selection.paths), [single]], "The largest goes first")
         XCTAssertTrue(selection.paths.allSatisfy { !FileManager.default.fileExists(atPath: $0) })
     }
 
@@ -737,7 +736,7 @@ final class AgentHistorySourceTests: XCTestCase {
         let result = source.perform(selected, context(resourceUsage: { $0 == unavailable ? nil : [] }))
         XCTAssertEqual(result.skippedItems, 1)
         XCTAssertEqual(result.freedBytes, expectedBytes)
-        XCTAssertEqual(result.partialDeletion?.keptFolders, [tx("1 conversation", "1 conversación")])
+        XCTAssertEqual(result.partialDeletion?.keptFolders, [tx("1 conversation: not deleted", "1 conversación: sin borrar")])
         XCTAssertTrue(FileManager.default.fileExists(atPath: unavailable))
         XCTAssertFalse(FileManager.default.fileExists(atPath: movable))
     }
@@ -783,7 +782,9 @@ final class AgentHistorySourceTests: XCTestCase {
         let partial = try XCTUnwrap(result.partialDeletion)
         XCTAssertEqual(partial.deletedFolders.count, 1)
         XCTAssertTrue(partial.deletedFolders[0].hasPrefix(tx("1 conversation", "1 conversación")))
-        XCTAssertEqual(partial.keptFolders, [tx("1 conversation", "1 conversación")])
+        XCTAssertEqual(partial.keptFolders, [tx("1 conversation: with open files", "1 conversación: con archivos abiertos")])
+        XCTAssertEqual(result.nextStep, tx("Close the conversations that are open and scan again.",
+                                           "Cierra las conversaciones que estén abiertas y vuelve a analizar."))
     }
 
     func testRunningCodexDeletesEveryClosedConversation() throws {
@@ -999,7 +1000,7 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: childPath))
         XCTAssertFalse(result.done)
         let partial = try XCTUnwrap(result.partialDeletion)
-        XCTAssertEqual(partial.keptFolders, [tx("files of 1 conversation", "archivos de 1 conversación")])
+        XCTAssertEqual(partial.keptFolders, [tx("files of 1 conversation: Codex left them in place", "archivos de 1 conversación: Codex los conservó")])
         XCTAssertTrue(partial.deletedFolders[0].hasPrefix(tx("2 conversations", "2 conversaciones")))
     }
 
@@ -1195,14 +1196,126 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertEqual(selection.conversationItems?.count, 12)
         tools.failIndexQuery = true
         let before = tools.indexQueries
-        let result = source.perform(selection, context())
+        var ctx = context(), waits = 0
+        ctx.deletionProgress = { if case .waiting = $0 { waits += 1 } }
+        let result = source.perform(selection, ctx)
         XCTAssertTrue(tools.deletes.isEmpty)
         XCTAssertTrue(all.allSatisfy { FileManager.default.fileExists(atPath: $0.path) })
         XCTAssertEqual(result.skippedItems, 12)
         XCTAssertFalse(result.problems.contains { $0.hasPrefix(changed) }, "\(result.problems)")
         XCTAssertEqual(result.problems.count, 1)
         XCTAssertTrue(result.problems[0].contains(tx("could not be read", "No se pudo leer")), "\(result.problems)")
+        XCTAssertEqual(result.nextStep, tx("Quit Codex and scan again.", "Cierra Codex y vuelve a analizar."))
+        XCTAssertGreaterThan(waits, 0, "The wait is explained while it lasts")
         XCTAssertLessThanOrEqual(tools.indexQueries - before, 6, "A failure of the whole index must not be retried per conversation")
+    }
+
+    func testIndexThatFailsHalfwaySaysWhyAndWhatToDo() throws {
+        let all = try oldConversations(3)
+        // Without a server each conversation reads the index again: the second read finds it broken.
+        let selection = try codexRow(.olderThan30Days, source.discover(context()))
+        var ctx = context()
+        ctx.deletionProgress = { if case .phase(.deleting) = $0 { self.tools.failIndexQuery = true } }
+        let result = source.perform(selection, ctx)
+        XCTAssertEqual(tools.deletes.count, 1)
+        XCTAssertEqual(all.filter { FileManager.default.fileExists(atPath: $0.path) }.count, 2)
+        XCTAssertEqual(result.skippedItems, 2)
+        XCTAssertEqual(result.partialDeletion?.keptFolders, [tx("2 conversations: Codex's list could not be read",
+                                                                "2 conversaciones: no se pudo leer la lista de Codex")])
+        XCTAssertEqual(result.nextStep, tx("Quit Codex and scan again.", "Cierra Codex y vuelve a analizar."))
+    }
+
+    /// Canceled while the third of 40 is being deleted: that one is finished and the other 37 never start.
+    private func assertCanceledAfterThree(_ result: CleanupRunResult, _ item: [String: Any], left: Int, line: UInt = #line) throws {
+        XCTAssertEqual(left, 37, line: line)
+        XCTAssertFalse(result.done, line: line)
+        XCTAssertEqual(result.problems, [], "Canceling is not a problem of any conversation", line: line)
+        XCTAssertEqual(result.skippedItems, 0, "Not run is neither kept nor failed", line: line)
+        XCTAssertFalse(result.deletionWasBlocked, line: line)
+        XCTAssertEqual(result.partialDeletion?.notRun, tx("37 conversations", "37 conversaciones"), line: line)
+        XCTAssertEqual(result.partialDeletion?.keptFolders, [], line: line)
+        XCTAssertEqual(result.nextStep, tx("Scan again to delete the rest.", "Vuelve a analizar para borrar el resto."), line: line)
+        let conversations = try XCTUnwrap(item["conversations"] as? [[String: Any]], line: line)
+        XCTAssertEqual(Dictionary(grouping: conversations) { $0["result"] as? String ?? "" }.mapValues(\.count),
+                       ["deleted": 3, "skipped": 37], line: line)
+    }
+
+    private func left(_ paths: [String]) -> Int { paths.filter { FileManager.default.fileExists(atPath: $0) }.count }
+
+    func testCancelingStopsBeforeTheNextCodexConversation() throws {
+        let all = try oldConversations(40)
+        let server = Server()
+        server.paths = tools.deletePaths
+        let codex = source([server])
+        let selection = try codexRow(.olderThan30Days, codex.discover(context()))
+        // With the window's own run: once a row starts deleting, `isCancelled` no longer sees the cancellation.
+        let window = CleanupDeletionRun(items: [.init(id: selection.id, name: "Codex", path: nil)], logger: { _ in })
+        XCTAssertTrue(window.begin(window.snapshot().items[0]))
+        server.onDelete = { _ in if server.requests.count == 3 { window.requestCancel() } }
+        var ctx = context()
+        ctx.deletionProgress = window.report
+        ctx.isCancelled = window.shouldStopPreparing
+        ctx.stopRequested = { window.snapshot().cancellationRequested }
+        let run = try historyItem(selection, ctx: ctx, source: codex)
+        XCTAssertFalse(window.shouldStopPreparing())
+        XCTAssertEqual(server.requests.count, 3)
+        XCTAssertTrue(tools.deletes.isEmpty)
+        try assertCanceledAfterThree(run.result, run.item, left: left(all.map(\.path)))
+    }
+
+    func testCancelingStopsBeforeTheNextConversationOfTheReducedCodex() throws {
+        let ids = (0..<40).map { _ in uuid() }
+        var paths = [String: String]()
+        for (offset, id) in ids.enumerated() { paths[id] = try dated(id, day: offset % 9 + 1) }
+        try index(ids.map { ($0, paths[$0]!, 45, false) })
+        let codex = try reduced(paths)
+        let selection = try codexRow(.olderThan30Days, codex.source.discover(context()))
+        var ctx = context()
+        ctx.stopRequested = { codex.small.requests.count >= 3 }
+        let run = try historyItem(selection, ctx: ctx, source: codex.source)
+        XCTAssertEqual([codex.small.requests.count, codex.full.requests.count], [3, 0])
+        try assertCanceledAfterThree(run.result, run.item, left: left(Array(paths.values)))
+    }
+
+    func testCancelingStopsBeforeTheNextClaudeConversation() throws {
+        let claude = try (0..<40).map { _ in try write(transcript(uuid()), message(60)) }
+        let selection = try row(.olderThan30Days, source.discover(context()))
+        var ctx = context()
+        ctx.stopRequested = { self.left(claude) <= 37 }
+        let run = try historyItem(selection, ctx: ctx)
+        try assertCanceledAfterThree(run.result, run.item, left: left(claude))
+    }
+
+    func testCancelingFinishesTheFamilyInProgress() throws {
+        let parent = uuid(), child = uuid(), other = uuid()
+        let parentPath = try dated(parent, day: 1, padding: 2000)
+        // An older agent, which only its own record links: Codex leaves it and Cala asks for it next.
+        let childPath = try dated(child, day: 1)
+        let otherPath = try dated(other, day: 2)
+        let db = try index([(parent, parentPath, 45, false), (child, childPath, 45, false), (other, otherPath, 45, false)])
+        try sql("ALTER TABLE threads ADD COLUMN source TEXT; UPDATE threads SET source="
+                + "'{\"subagent\":{\"thread_spawn\":{\"parent_thread_id\":\"\(parent)\"}}}' WHERE id='\(child)'", db)
+        let server = Server()
+        server.paths = [parent: parentPath, child: childPath, other: otherPath]
+        let source = source([server])
+        let selection = try codexRow(.olderThan30Days, source.discover(context()))
+        XCTAssertEqual(selection.conversationItems?.count, 2)
+        var canceled = false
+        server.onDelete = { _ in canceled = true }
+        var ctx = context()
+        ctx.stopRequested = { canceled }
+        let result = source.perform(selection, ctx)
+        XCTAssertEqual(server.requests, [parent, child])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: otherPath))
+        XCTAssertEqual(result.skippedItems, 0)
+        XCTAssertEqual(result.problems, [])
+        XCTAssertEqual(result.partialDeletion?.notRun, tx("1 conversation", "1 conversación"))
+
+        // Canceled before anything started.
+        let none = self.source([Server()]).perform(try codexRow(.olderThan30Days, source.discover(context())), ctx)
+        XCTAssertFalse(none.done)
+        XCTAssertEqual([none.freedBytes, Int64(none.skippedItems ?? -1)], [0, 0])
+        XCTAssertEqual(none.partialDeletion, .init(deletedFolders: [], keptFolders: [], notRun: tx("1 conversation", "1 conversación")))
     }
 
     func testIndexThatRecoversLetsEveryConversationProceed() throws {
@@ -1351,15 +1464,17 @@ final class AgentHistorySourceTests: XCTestCase {
 
     // MARK: Real Codex, on fabricated data
 
-    /// Opt-in: CALA_CODEX_BENCH is a temporary home with fabricated conversations in `.codex`, and
-    /// CALA_CODEX_BENCH_TOOL the `codex` to run. Deletes every conversation in it and prints the time.
+    /// Opt-in: CALA_CODEX_BENCH is a disposable home with a copy of `.codex`, and CALA_CODEX_BENCH_TOOL the `codex`
+    /// to run (isolate it there). Deletes the conversations older than 30 days and prints the time.
+    /// _IDS: a file with the only ones to delete. _LIMIT: that many, evenly spread by size. _FULL: without `CodexReducedHome`.
     func testBenchmarkDeletingWithTheRealCodex() throws {
         let variables = ProcessInfo.processInfo.environment
         guard let home = variables["CALA_CODEX_BENCH"], let tool = variables["CALA_CODEX_BENCH_TOOL"] else {
             throw XCTSkip("Set CALA_CODEX_BENCH and CALA_CODEX_BENCH_TOOL")
         }
         let real = WorktreeCleanupCore.realPath(home)
-        try XCTSkipIf(!real.hasPrefix("/private/tmp/") || real == NSHomeDirectory(), "Only a temporary home can be used")
+        let owner = String(cString: getpwuid(getuid()).pointee.pw_dir)
+        try XCTSkipIf(real == "/" || owner.hasPrefix(real) || real.hasPrefix(owner), "Only a disposable home can be used")
         struct Locator: ToolLocating {
             let tool: String
             let developerToolsInstalled = true
@@ -1368,18 +1483,47 @@ final class AgentHistorySourceTests: XCTestCase {
         var ctx = CleanupContext(home: real, environment: .init(path: ["/usr/bin", "/bin"], variables: [:]), tools: Locator(tool: tool),
                                  runner: ToolProcess.live, runningApps: [], ownBundleID: nil, projects: [], now: Date(),
                                  isCancelled: { false }, sameVolumeAsHome: { _ in true })
-        let source = AgentHistorySource()
-        let selection = try codexRow(.olderThan30Days, source.discover(ctx))
+        let full = variables["CALA_CODEX_BENCH_FULL"] != nil
+        let source = full ? AgentHistorySource(openCodexServer: CodexAppServer.open) : AgentHistorySource()
+        // As the window does: with its index, in parallel. The deletion reads everything again.
+        var preview = ctx
+        preview.deferChecks = true
+        preview.previewCache = CleanupPreviewCache(directory: URL(fileURLWithPath: real + "/index"))
+        var selection = try codexRow(variables["CALA_CODEX_BENCH_IDS"] == nil ? .olderThan30Days : .allExceptOpen, source.discover(preview))
+        var items = try XCTUnwrap(selection.conversationItems)
+        let offered = items.count
+        if let file = variables["CALA_CODEX_BENCH_IDS"] {
+            let ids = Set(try String(contentsOfFile: file, encoding: .utf8).split(separator: "\n").map(String.init))
+            items = items.filter { ids.contains($0.id) }
+        }
+        if let limit = variables["CALA_CODEX_BENCH_LIMIT"].flatMap(Int.init), limit < items.count {
+            items.sort { ($0.estimate?.bytes ?? 0, $0.id) < ($1.estimate?.bytes ?? 0, $1.id) }
+            items = (0..<limit).map { items[(2 * $0 + 1) * items.count / (2 * limit)] }
+        }
+        selection.conversationItems = items
+        selection.paths = items.flatMap(\.paths)
+        let bytes = items.reduce(Int64(0)) { $0 + ($1.estimate?.bytes ?? 0) }
         var captures = 0
         ctx.liveUsage = { captures += 1; return WorktreeProcessUsage.capture() }
         _ = CleanupTiming.drain()
         let start = Date()
+        var milestones = [String]()
+        var next = 10
+        let files = selection.paths.count
+        ctx.deletionProgress = { update in
+            guard case let .filesDeleted(done, _) = update, done * 100 >= next * files, next <= 100 else { return }
+            let left = items.reduce(Int64(0)) { $0 + (FileManager.default.fileExists(atPath: $1.paths[0]) ? $1.estimate?.bytes ?? 0 : 0) }
+            milestones.append(String(format: "%d%% of files %.0f s, %.0f%% of bytes", next, Date().timeIntervalSince(start), 100 - 100 * Double(left) / Double(max(1, bytes))))
+            while done * 100 >= next * files { next += 10 }
+        }
         let result = source.perform(selection, ctx)
+        let seconds = Date().timeIntervalSince(start)
         print("BENCH phases", CleanupTiming.drain())
-        print(String(format: "BENCH %d conversations, %d files, %.2f s, %d process inspections, left on disk %d, freed %lld of %lld, problems %@",
-                     selection.conversationItems?.count ?? 0, selection.paths.count, Date().timeIntervalSince(start), captures,
-                     selection.paths.filter { FileManager.default.fileExists(atPath: $0) }.count, result.freedBytes ?? -1,
-                     selection.estimate?.bytes ?? -1, String(describing: Dictionary(grouping: result.problems) { $0 }.mapValues(\.count))))
+        print("BENCH progress", milestones.joined(separator: " | "))
+        print(String(format: "BENCH %@: %d of %d offered conversations, %d files, %.1f s, %.3f s each, %d process inspections, left on disk %d, freed %lld of %lld, problems %@",
+                     full ? "complete" : "reduced", items.count, offered, files, seconds, seconds / Double(max(1, items.count)), captures,
+                     selection.paths.filter { FileManager.default.fileExists(atPath: $0) }.count, result.freedBytes ?? -1, bytes,
+                     String(describing: Dictionary(grouping: result.problems) { $0 }.mapValues(\.count))))
     }
 
     // MARK: Codex's app server
@@ -1390,10 +1534,15 @@ final class AgentHistorySourceTests: XCTestCase {
         var paths: [String: String] = [:]
         var requests = [String]()
         var closed = 0
+        var version: String?
+        var onDelete: (String) -> Void = { _ in }
+        var afterDelete: (String) -> Void = { _ in }
         func delete(_ id: String, isCancelled: () -> Bool) -> CodexDeletion {
             requests.append(id)
+            onDelete(id)
             let answer = answers[id] ?? fallback
             if answer == .deleted, let path = paths[id] { try? FileManager.default.removeItem(atPath: path) }
+            afterDelete(id)
             return answer
         }
         func close() { closed += 1 }
@@ -1404,7 +1553,7 @@ final class AgentHistorySourceTests: XCTestCase {
         return AgentHistorySource(codexCLIIsRunning: { false }, openCodexServer: { _, _, _, _ in started(); return next.popFirst() })
     }
 
-    func testOneServerDeletesEveryConversationWithOneIndexReadAndOneInspection() throws {
+    func testOneServerDeletesEveryConversationCheckingEachOneAgain() throws {
         let all = try oldConversations(10)
         let server = Server()
         server.paths = tools.deletePaths
@@ -1416,7 +1565,10 @@ final class AgentHistorySourceTests: XCTestCase {
         ctx.liveUsage = { captures += 1; return self.codexUsage(open: [all[3].path])() }
         let result = source.perform(selection, ctx)
         XCTAssertEqual(Set(server.requests), Set(all.map(\.id)).subtracting([all[3].id]))
-        XCTAssertEqual([starts, captures, tools.indexQueries - before, server.closed], [1, 1, 1, 1])
+        // Starting Codex and reading transcripts is shared. What protects each conversation is looked at for each one.
+        XCTAssertEqual([starts, server.closed], [1, 1])
+        XCTAssertEqual(captures, 10)
+        XCTAssertGreaterThanOrEqual(tools.indexQueries - before, 10)
         XCTAssertTrue(tools.deletes.isEmpty)
         XCTAssertEqual(result.problems, [tx("Conversations kept because they are open: ", "Conversaciones conservadas por estar abiertas: ") + "1"])
     }
@@ -1470,6 +1622,128 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertTrue(tools.deletes.isEmpty)
     }
 
+    /// Runs `after` when Codex has finished with each conversation.
+    private func hooked(_ after: @escaping (String) -> Void) -> Server {
+        let server = Server()
+        server.afterDelete = after
+        return server
+    }
+
+    func testACodexConversationOpenedWhileAnotherIsDeletedIsKept() throws {
+        _ = try oldConversations(2)
+        var opened = false, order: [String] = []
+        let server = hooked { _ in opened = true }
+        server.paths = tools.deletePaths
+        let source = source([server])
+        let selection = try codexRow(.olderThan30Days, source.discover(context()))
+        order = try XCTUnwrap(selection.conversationItems).compactMap(\.paths.first)
+        var ctx = context()
+        ctx.liveUsage = { self.codexUsage(open: opened ? [order[1]] : [])() }
+        _ = source.perform(selection, ctx)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: order[1]))
+    }
+
+    func testAClaudeConversationOpenedWhileAnotherIsDeletedIsKept() throws {
+        for _ in 0..<2 { try write(transcript(uuid()), message(50)) }
+        let selection = try row(.olderThan30Days, source.discover(context()))
+        let order = try XCTUnwrap(selection.conversationItems).compactMap(\.paths.first)
+        var ctx = context()
+        ctx.liveUsage = { self.codexUsage(open: FileManager.default.fileExists(atPath: order[0]) ? [] : [order[1]])() }
+        _ = source.perform(selection, ctx)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: order[1]))
+    }
+
+    func testASubagentCreatedWhileAnotherConversationIsDeletedKeepsItsFamily() throws {
+        let all = try oldConversations(2), late = uuid()
+        let db = fixture.home + "/.codex/state_5.sqlite"
+        var order: [String] = [], latePath = "", second = ""
+        var server: Server!
+        server = hooked { id in
+            if server.requests.count == 1 {
+                latePath = try! self.write(".codex/sessions/rollout-" + late + ".jsonl", self.rollout(late, days: 0), mtimeDays: 0)
+                try! self.sql("INSERT INTO threads VALUES ('\(late)', \(Int(self.fixture.now.timeIntervalSince1970)), 0, '\(latePath)');"
+                    + "INSERT INTO thread_spawn_edges VALUES ('\(second)', '\(late)');", db)
+            } else if id == second { try? FileManager.default.removeItem(atPath: latePath) } // Codex deletes descendants.
+        }
+        server.paths = tools.deletePaths
+        let source = source([server])
+        let selection = try codexRow(.olderThan30Days, source.discover(context()))
+        order = try XCTUnwrap(selection.conversationItems).compactMap(\.paths.first)
+        second = all.first { $0.path == order[1] }!.id
+        var ctx = context()
+        ctx.liveUsage = codexUsage(open: [])
+        let result = source.perform(selection, ctx)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: latePath))
+    }
+
+    func testAnUnlinkedSubagentOpenedWhileItsParentIsDeletedIsKept() throws {
+        let parent = uuid(), child = uuid()
+        let parentPath = try write(".codex/sessions/rollout-" + parent + ".jsonl", rollout(parent, days: 60), mtimeDays: 60)
+        let childPath = try write(".codex/sessions/rollout-" + child + ".jsonl", rollout(child, days: 60), mtimeDays: 60)
+        let db = try index([(parent, parentPath, 45, false), (child, childPath, 45, false)])
+        try sql("ALTER TABLE threads ADD COLUMN source TEXT; UPDATE threads SET source="
+                + "'{\"subagent\":{\"thread_spawn\":{\"parent_thread_id\":\"\(parent)\"}}}' WHERE id='\(child)'", db)
+        var opened = false
+        let server = hooked { id in if id == parent { Thread.sleep(forTimeInterval: 2.5); opened = true } }
+        server.paths = [parent: parentPath, child: childPath]
+        let source = source([server])
+        let selection = try codexRow(.olderThan30Days, source.discover(context()))
+        XCTAssertEqual(selection.paths, [parentPath, childPath])
+        var ctx = context()
+        ctx.liveUsage = { self.codexUsage(open: opened ? [childPath] : [])() }
+        _ = source.perform(selection, ctx)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: childPath))
+    }
+
+    func testACopyWithoutDateDoesNotHideARecentMessage() throws {
+        let blob = "{\"type\":\"api-request-blob\",\"message\":{\"role\":\"user\"}}\n"
+        let path = try write(transcript(uuid()), message(2) + blob, mtimeDays: 60)
+        let selection = try row(.olderThan30Days, source.discover(context()))
+        XCTAssertEqual(selection.paths, [])
+    }
+
+    func testASubagentOnlyInAnAbandonedWALKeepsItsFamily() throws {
+        let all = try oldConversations(1), child = uuid()
+        let childPath = try write(".codex/sessions/rollout-" + child + ".jsonl", rollout(child, days: 1), mtimeDays: 1)
+        let approved = try codexRow(.olderThan30Days, source.discover(context()))
+        XCTAssertEqual(approved.paths, [all[0].path])
+        let db = fixture.home + "/.codex/state_5.sqlite"
+        var c: OpaquePointer?
+        XCTAssertEqual(sqlite3_open(db, &c), SQLITE_OK)
+        XCTAssertEqual(sqlite3_exec(c, """
+            PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0;
+            INSERT INTO threads VALUES ('\(child)', \(Int(fixture.now.timeIntervalSince1970)), 0, '\(childPath)');
+            INSERT INTO thread_spawn_edges VALUES ('\(all[0].id)', '\(child)');
+            """, nil, nil, nil), SQLITE_OK)
+        let wal = try Data(contentsOf: URL(fileURLWithPath: db + "-wal")), main = try Data(contentsOf: URL(fileURLWithPath: db))
+        sqlite3_close(c)
+        try? FileManager.default.removeItem(atPath: db + "-shm")
+        try main.write(to: URL(fileURLWithPath: db)); try wal.write(to: URL(fileURLWithPath: db + "-wal"))
+        let result = source.perform(approved, context())
+        XCTAssertTrue(tools.deletes.isEmpty, "\(result)")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: all[0].path))
+        XCTAssertEqual(try codexRow(.olderThan30Days, source.discover(context())).paths, [])
+    }
+
+    func testAClaudeSessionResumedWhileAnotherIsDeletedIsKept() throws {
+        for _ in 0..<2 { try write(transcript(uuid()), message(50)) }
+        let selection = try row(.olderThan30Days, source.discover(context()))
+        let order = try XCTUnwrap(selection.conversationItems).compactMap(\.paths.first)
+        var ctx = context()
+        ctx.liveUsage = codexUsage(open: [])
+        var once = false
+        ctx.deletionProgress = { update in
+            guard case .phase = update, !once else { return }
+            once = true
+            let id = ((order[1] as NSString).lastPathComponent as NSString).deletingPathExtension
+            try! self.fixture.json(["pid": getpid(), "sessionId": id], at: ".claude/sessions/\(getpid()).json")
+        }
+        _ = source.perform(selection, ctx)
+        XCTAssertTrue(once)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: order[0]))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: order[1]))
+    }
+
     func testConversationCodexIsWritingIsReportedAsOpen() throws {
         let all = try oldConversations(2)
         let server = Server()
@@ -1508,6 +1782,204 @@ final class AgentHistorySourceTests: XCTestCase {
                                             "Conversaciones conservadas porque no se pudo comprobar su uso: ") + "8"])
     }
 
+    // MARK: Codex looking at one folder
+
+    /// A conversation as Codex 0.180.0 writes it, in the folder of its day.
+    private func dated(_ id: String, day: Int, folder: String? = nil, named: String? = nil, fields: String = "", padding: Int = 0) throws -> String {
+        let text = """
+            {"timestamp":"\(stamp(60))","type":"session_meta","payload":{"id":"\(id)","session_id":"\(id)","timestamp":"\(stamp(60))","cwd":"/tmp","originator":"codex","cli_version":"0.180.0"\(fields)}}
+            {"type":"response_item","payload":{"type":"message","role":"user"},"timestamp":"\(stamp(60))"}
+            """ + "\n" + String(repeating: "{\"timestamp\":\"\(stamp(60))\",\"type\":\"event_msg\",\"payload\":{\"type\":\"agent_message\"}}\n", count: padding)
+        let folder = folder ?? String(format: "sessions/2026/10/%02d", day)
+        return try write(".codex/\(folder)/rollout-2026-10-\(String(format: "%02d", day))T10-00-00-\(named ?? id).jsonl", text, mtimeDays: 60)
+    }
+
+    private struct Reduced { let source: AgentHistorySource; let full: Server; let small: Server; let homes: () -> [String] }
+
+    private func reduced(_ paths: [String: String], version: String? = "0.180.0") throws -> Reduced {
+        try FileManager.default.createDirectory(atPath: fixture.home + "/.codex/thread-writer-locks", withIntermediateDirectories: true)
+        let full = Server(), small = Server()
+        for server in [full, small] { server.version = version; server.paths = paths }
+        var homes = [String]()
+        let codex = fixture.home + "/.codex"
+        let source = AgentHistorySource(codexCLIIsRunning: { false }, openCodexServer: { _, _, _, _ in full }, openReducedServer: { _, variables, home, _ in
+            homes.append(home)
+            XCTAssertEqual(variables["CODEX_HOME"], home)
+            XCTAssertEqual(variables["CODEX_SQLITE_HOME"], codex, "The databases are always the real ones")
+            XCTAssertEqual(WorktreeCleanupCore.realPath(home + "/thread-writer-locks"), codex + "/thread-writer-locks", "And the writer locks")
+            return small
+        })
+        return .init(source: source, full: full, small: small, homes: { homes })
+    }
+
+    func testKnownCodexDeletesLargestFirstSeeingOnlyTheFolderOfEachConversation() throws {
+        let ids = (0..<4).map { _ in uuid() }
+        var paths = [String: String]()
+        for (offset, id) in ids.enumerated() { paths[id] = try dated(id, day: offset + 1, padding: offset == 2 ? 2000 : 0) }
+        // An archived one, and an agent from the next day with its parent.
+        let old = uuid(), child = uuid()
+        paths[old] = try dated(old, day: 9, folder: "archived_sessions")
+        let childPath = try dated(child, day: 2)
+        try index((ids + [child]).map { ($0, paths[$0] ?? childPath, 45, false) } + [(old, paths[old]!, 45, true)], children: [(ids[0], child)])
+        let codex = try reduced(paths)
+        var seen = [String: [String]]()
+        codex.small.onDelete = { id in
+            let home = codex.homes()[0]
+            seen[id] = ["sessions", "archived_sessions"].filter { FileManager.default.fileExists(atPath: home + "/" + $0) }
+                .map { $0 + ">" + WorktreeCleanupCore.realPath(home + "/" + $0).replacingOccurrences(of: self.fixture.home + "/.codex/", with: "") }
+            if id == ids[0] { try? FileManager.default.removeItem(atPath: childPath) }
+        }
+        let selections = try [AgentConversationFilter.olderThan30Days, .archivedOnly].map { try codexRow($0, codex.source.discover(context())) }
+        let result = codex.source.perform(selections[0], context())
+        XCTAssertTrue(result.done, "\(result.problems)")
+        XCTAssertEqual(codex.full.requests, [])
+        XCTAssertEqual(codex.small.requests.first, ids[2], "The largest first")
+        if seen[old] == nil { XCTAssertTrue(codex.source.perform(selections[1], context()).done) }
+        XCTAssertEqual(seen, [ids[0]: ["sessions>sessions/2026/10"], ids[1]: ["sessions>sessions/2026/10/02"], ids[2]: ["sessions>sessions/2026/10/03"],
+                              ids[3]: ["sessions>sessions/2026/10/04"], old: ["archived_sessions>archived_sessions"]])
+        XCTAssertTrue(paths.values.allSatisfy { !FileManager.default.fileExists(atPath: $0) })
+        XCTAssertTrue(codex.homes().allSatisfy { !FileManager.default.fileExists(atPath: $0) }, "The temporary home is removed")
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.home + "/.codex/thread-writer-locks"), "And nothing it links to")
+    }
+
+    func testAnyOtherCodexVersionReadsEverythingItself() throws {
+        for version in ["0.180.1", "0.181.0-alpha.1", nil] {
+            let id = uuid(), path = try dated(id, day: 1)
+            try? FileManager.default.removeItem(atPath: fixture.home + "/.codex/state_5.sqlite")
+            try index([(id, path, 45, false)])
+            let codex = try reduced([id: path], version: version)
+            XCTAssertTrue(codex.source.perform(try codexRow(.olderThan30Days, codex.source.discover(context())), context()).done)
+            XCTAssertEqual(codex.homes(), [], version ?? "no version")
+            XCTAssertEqual(codex.full.requests, [id])
+        }
+    }
+
+    /// What Codex looks for in every transcript. Each case must reach the Codex that sees them all.
+    func testConversationsThatOthersNeedAreLeftToTheCompleteCodex() throws {
+        let other = uuid()
+        let cases: [(String, (String) throws -> Void)] = [
+            ("a fork continues from its history", { _ = try self.dated(other, day: 7, fields: ",\"history_base\":{\"thread_id\":\"\($0)\",\"end_ordinal_exclusive\":1,\"end_byte_offset\":1}") }),
+            ("an archived fork", { _ = try self.dated(other, day: 7, folder: "archived_sessions", fields: ",\"history_base\":{\"thread_id\":\"\($0)\",\"end_ordinal_exclusive\":1,\"end_byte_offset\":1}") }),
+            ("a side chat attached to it", { _ = try self.dated(other, day: 7, fields: ",\"attached_thread\":true,\"forked_from_id\":\"\($0)\"") }),
+            ("another transcript of the thread, after a revert", { _ = try self.dated($0, day: 7, named: $0 + "_" + other) }),
+            ("a transcript that cannot be read", { _ in _ = try self.write(".codex/sessions/2026/10/07/rollout-2026-10-07T10-00-00-\(other).jsonl.zst", "not zstd") }),
+            ("a transcript being created", { _ in
+                let path = try self.write(".codex/sessions/2026/10/07/rollout-2026-10-07T10-00-00-\(other).jsonl", "{\"timest")
+                try FileManager.default.setAttributes([.modificationDate: Date()], ofItemAtPath: path) }),
+            ("a name in the session index", { try self.fixture.write(Data("{\"id\":\"\($0)\",\"thread_name\":\"x\"}\n".utf8), at: ".codex/session_index.jsonl") }),
+            ("a store of images", { _ in try self.fixture.write(Data(), at: ".codex/rollout-images/images_1.sqlite") }),
+            ("managed settings", { _ in try self.fixture.write(Data(), at: ".codex/managed_config.toml") }),
+        ]
+        for (name, prepare) in cases {
+            for late in [false, true] {
+                try? FileManager.default.removeItem(atPath: fixture.home + "/.codex")
+                let id = uuid(), free = uuid()
+                let paths = [id: try dated(id, day: 1), free: try dated(free, day: 1, padding: 500)]
+                try index(paths.map { ($0.key, $0.value, 45, false) })
+                let codex = try reduced(paths)
+                if !late { try prepare(id) }
+                let selection = try codexRow(.olderThan30Days, codex.source.discover(context()))
+                XCTAssertEqual(selection.conversationItems?.count, 2, name)
+                // Late: it appears after the group was read, while Codex deletes the first one.
+                if late {
+                    codex.small.onDelete = { deleted in
+                        guard deleted == free else { return }
+                        do { try prepare(id) } catch { XCTFail("\(name): \(error)") }
+                    }
+                }
+                _ = codex.source.perform(selection, context())
+                XCTAssertFalse(codex.small.requests.contains(id), "\(name), late: \(late)")
+                XCTAssertTrue(codex.full.requests.contains(id), "\(name), late: \(late)")
+            }
+        }
+    }
+
+    func testForksDeletedTogetherWithTheirOriginNeedNothingElse() throws {
+        // A subagent whose history continues from its parent's is inside the same family.
+        let id = uuid(), child = uuid()
+        let paths = [id: try dated(id, day: 1), child: try dated(child, day: 1, fields: ",\"history_base\":{\"thread_id\":\"\(id)\",\"end_ordinal_exclusive\":1,\"end_byte_offset\":1}")]
+        try index(paths.map { ($0.key, $0.value, 45, false) }, children: [(id, child)])
+        let codex = try reduced(paths)
+        XCTAssertTrue(codex.source.perform(try codexRow(.olderThan30Days, codex.source.discover(context())), context()).done)
+        XCTAssertEqual([codex.small.requests, codex.full.requests], [[id, child], []])
+    }
+
+    func testCompleteCodexDecidesWhatTheReducedOneRefusesOrLeavesHalfway() throws {
+        for (answer, removes) in [(CodexDeletion.refused(nil), false), (.unsupported, false), (.lost, false), (.lost, true)] {
+            try? FileManager.default.removeItem(atPath: fixture.home + "/.codex")
+            let all = (0..<3).map { _ in uuid() }
+            var paths = [String: String]()
+            for id in all { paths[id] = try dated(id, day: 1) }
+            try index(paths.map { ($0.key, $0.value, 45, false) })
+            let codex = try reduced(paths)
+            codex.small.fallback = answer
+            if removes { codex.small.onDelete = { try? FileManager.default.removeItem(atPath: paths[$0]!) } }
+            let result = codex.source.perform(try codexRow(.olderThan30Days, codex.source.discover(context())), context())
+            XCTAssertTrue(result.done, "\(answer) \(result.problems)")
+            XCTAssertEqual(Set(codex.full.requests), Set(all), "Also when only its records are left")
+            XCTAssertEqual(codex.small.requests.count, answer == .refused(nil) ? 3 : 1, "\(answer)")
+        }
+        // A writer is not something the complete one would see differently.
+        let id = uuid(), path = try dated(id, day: 2)
+        try? FileManager.default.removeItem(atPath: fixture.home + "/.codex/state_5.sqlite")
+        try index([(id, path, 45, false)])
+        let codex = try reduced([id: path])
+        codex.small.fallback = .inUse
+        XCTAssertFalse(codex.source.perform(try codexRow(.olderThan30Days, codex.source.discover(context())), context()).done)
+        XCTAssertEqual(codex.full.requests, [])
+        XCTAssertTrue(FileManager.default.fileExists(atPath: path))
+    }
+
+    /// The conversations of a group are read together, and each one is looked at again before its own deletion.
+    func testChangesWhileTheFirstOfAGroupIsDeletedKeepTheOthers() throws {
+        let first = uuid(), spawns = uuid(), older = uuid(), opened = uuid(), indexed = uuid(), last = uuid(), late = uuid(), hidden = uuid()
+        var paths = [String: String]()
+        for id in [first, spawns, older, opened, indexed, last] { paths[id] = try dated(id, day: 1, padding: id == first ? 2000 : 0) }
+        let db = try index(paths.map { ($0.key, $0.value, 45, false) })
+        try sql("ALTER TABLE threads ADD COLUMN source TEXT", db)
+        let codex = try reduced(paths)
+        let selection = try codexRow(.olderThan30Days, codex.source.discover(context()))
+        var agents = [String: String]()
+        codex.small.onDelete = { id in
+            guard id == first else { return }
+            do {
+                // One agent in Codex's table, and one that only its own record links.
+                for id in [late, hidden] { agents[id] = try self.dated(id, day: 2) }
+                try self.sql("""
+                    INSERT INTO threads SELECT '\(late)', updated_at, 0, '\(agents[late]!)', NULL FROM threads WHERE id='\(first)';
+                    INSERT INTO thread_spawn_edges VALUES ('\(spawns)', '\(late)');
+                    INSERT INTO threads SELECT '\(hidden)', updated_at, 0, '\(agents[hidden]!)',
+                        '{"subagent":{"thread_spawn":{"parent_thread_id":"\(older)"}}}' FROM threads WHERE id='\(first)';
+                    UPDATE threads SET updated_at=updated_at+1 WHERE id='\(indexed)';
+                    """, db)
+            } catch { XCTFail("\(error)") }
+        }
+        var ctx = context()
+        ctx.liveUsage = { self.codexUsage(open: codex.small.requests.isEmpty ? [] : [paths[opened]!])() }
+        let result = codex.source.perform(selection, ctx)
+        XCTAssertEqual(codex.small.requests, [first, last])
+        XCTAssertEqual(codex.full.requests, [])
+        XCTAssertEqual(left(Array(paths.values)), 4)
+        XCTAssertEqual(left(Array(agents.values)), 2)
+        XCTAssertEqual(result.skippedItems, 4)
+    }
+
+    func testReducedCodexIsNotUsedForAConversationThatChangedOrIsBeingWritten() throws {
+        let ids = (0..<3).map { _ in uuid() }
+        var paths = [String: String]()
+        for (offset, id) in ids.enumerated() { paths[id] = try dated(id, day: 1, padding: 1000 - offset * 400) }
+        try index(paths.map { ($0.key, $0.value, 45, false) })
+        let codex = try reduced(paths)
+        codex.small.onDelete = { _ in
+            _ = try? self.write(".codex/thread-writer-locks/\(ids[1]).lock", "")
+            let handle = FileHandle(forWritingAtPath: paths[ids[2]]!)
+            handle?.seekToEndOfFile(); handle?.write(Data("{}\n".utf8)); try? handle?.close()
+        }
+        let result = codex.source.perform(try codexRow(.olderThan30Days, codex.source.discover(context())), context())
+        XCTAssertEqual([codex.small.requests, codex.full.requests], [[ids[0]], []])
+        XCTAssertEqual(result.skippedItems, 2)
+    }
+
     /// The JSON-lines client against a small real process.
     func testAppServerClient() throws {
         let home = fixture.home, script = home + "/codex"
@@ -1516,7 +1988,7 @@ final class AgentHistorySourceTests: XCTestCase {
             while read -r line; do
               id=$(printf '%s' "$line" | /usr/bin/sed -n 's/.*"id":\([0-9]*\).*/\1/p')
               case "$line" in
-                *'"initialize"'*) echo '{"method":"note","params":{}}'; echo "{\"id\":$id,\"result\":{\"codexHome\":\"$CODEX_HOME\"}}";;
+                *'"initialize"'*) echo '{"method":"note","params":{}}'; echo "{\"id\":$id,\"result\":{\"codexHome\":\"$CODEX_HOME\",\"userAgent\":\"cala/0.180.0 (Mac OS 27.2.0; arm64)\"}}";;
                 *gone*) echo "{\"id\":$id,\"result\":{}}";;
                 *busy*) echo "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"thread already has an active writer\"}}";;
                 *old*) echo "{\"id\":$id,\"error\":{\"code\":-32600,\"message\":\"Invalid request: unknown variant `thread/delete`\"}}";;
@@ -1530,6 +2002,7 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertNil(CodexAppServer("/usr/bin/true", environment, codexHome: home, isCancelled: { false }))
         XCTAssertNil(CodexAppServer(home + "/missing", environment, codexHome: home, isCancelled: { false }))
         let server = try XCTUnwrap(CodexAppServer(script, environment, codexHome: home, timeout: 5, isCancelled: { false }))
+        XCTAssertEqual(server.version, "0.180.0")
         XCTAssertEqual(server.delete("gone", isCancelled: { false }), .deleted)
         XCTAssertEqual(server.delete("busy", isCancelled: { false }), .inUse)
         XCTAssertEqual(server.delete("old", isCancelled: { false }), .unsupported)
