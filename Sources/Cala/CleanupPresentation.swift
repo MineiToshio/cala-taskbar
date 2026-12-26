@@ -71,8 +71,52 @@ struct CleanupStatus: Equatable {
     }
 }
 
+/// Why deletion would refuse a worktree, known before anything is selected. Every reason goes through
+/// `WorktreeRow.deletionObstacle`: a worktree with one has no checkbox, is not in the total and shows the reason.
+enum WorktreeObstacle: Equatable {
+    case foreignFiles(uid_t)
+    case status(WorktreeVerificationIssue)
+    case unsupportedLocation
+    /// A reason found while scanning (repository storage, submodules, conflicts, protected folders).
+    case scan(String)
+    case otherOwner(String)
+    case ownerUnknown
+    case useUnknown
+    case process(WorktreeProcessUsage.Owner)
+
+    var status: CleanupStatus {
+        let cannotDelete = tx("Can’t delete", "No se puede borrar")
+        switch self {
+        case .foreignFiles(let uid):
+            let owner = CleanupSharedAccess.accountName(uid) ?? tx("another account", "otra cuenta")
+            let label = tx("Has files from \(owner)", "Tiene archivos de \(owner)")
+            return .init(.caution, "lock", label, label, kind: .lock)
+        case .status(let issue):
+            return .init(.caution, "lock", tx("Locked", "Bloqueado"), issue.text, kind: .lock)
+        case .unsupportedLocation:
+            return .init(.neutral, "minus.circle", cannotDelete,
+                         tx("It contains another worktree or is outside local storage.",
+                            "Contiene otro worktree o está fuera del disco local."), kind: .lock)
+        case .scan(let reason):
+            return .init(.neutral, "minus.circle", cannotDelete, reason, kind: .lock)
+        case .otherOwner(let owner):
+            return .init(.caution, "lock", cannotDelete,
+                         tx("The Git metadata belongs to \(owner).", "Los datos de Git son de \(owner)."), kind: .lock)
+        case .ownerUnknown:
+            return .init(.caution, "questionmark.circle", cannotDelete,
+                         tx("Couldn’t check who owns the repository. Scan again to retry.",
+                            "No se pudo comprobar de quién es el repositorio. Vuelve a analizar para reintentarlo."), kind: .lock)
+        case .useUnknown:
+            return .init(.caution, "questionmark.circle", tx("Use not checked", "Uso sin comprobar"),
+                         tx("Couldn’t check which apps use it, so Cala won’t delete it. Scan again to retry.",
+                            "No se pudo comprobar qué apps lo usan, así que Cala no lo borrará. Vuelve a analizar para reintentarlo."), kind: .lock)
+        case .process(let owner):
+            return .observedUse(owner, protected: true)
+        }
+    }
+}
+
 extension WorktreeProcessUsage.Owner {
-    var cleanupName: String { isGitFSMonitor ? "Git fsmonitor" : name }
     var cleanupProcess: String { "\(cleanupName) (pid \(pid))" }
 }
 
@@ -93,7 +137,7 @@ extension WorktreeRow {
                      "Bloqueado con el motivo «\(reason)». Márcalo solo si ya no lo necesitas.")
             facts.append(.init(.danger, "lock.fill", tx("Locked", "Bloqueado"), detail, kind: .lock))
         }
-        if isInUse {
+        if isInUse, deletionObstacle != .useUnknown {
             let protected = processUsers.filter { !$0.canTerminate }.min { $0.pid < $1.pid }
             let owner = protected ?? processOwner
             facts += CleanupStatus.observedUses(owner, protected: protected != nil || owner?.canTerminate == false, quitting: processUsers)
@@ -132,18 +176,6 @@ extension WorktreeRow {
                 : tx("\(count) files exceed the backup limit (100 MB per file, 200 MB per worktree) and will be deleted without a copy: \(names)",
                      "\(count) archivos superan el límite de la copia (100 MB por archivo, 200 MB por worktree) y se borrarán sin copia: \(names)")
             facts.append(.init(.caution, "exclamationmark.triangle", label, limit, kind: .loss))
-        }
-        if let statusBlock {
-            let label = tx("Locked", "Bloqueado")
-            facts.insert(.init(.caution, "lock", label, statusBlock.text, kind: .lock), at: 0)
-        }
-        if let uid = node.foreignFilesOwner {
-            let owner = CleanupSharedAccess.accountName(uid) ?? tx("another account", "otra cuenta")
-            let label = tx("Has files from \(owner)", "Tiene archivos de \(owner)")
-            facts.insert(.init(.caution, "lock", label, label, kind: .lock), at: 0)
-        } else if let owner = node.otherOwner {
-            let text = tx("The Git metadata belongs to \(owner).", "Los datos de Git son de \(owner).")
-            facts.append(.init(.caution, "lock", text, text))
         }
         if let filter = node.filterReview {
             let count = filter.count
@@ -216,10 +248,10 @@ extension WorktreeRow {
                                tx("The copy doesn’t keep extended attributes or hard links (\(count) files).",
                                   "La copia no conserva atributos extendidos ni enlaces duros (\(count) archivos)."), kind: .loss))
         }
-        if !canSelectForCleanup, statusBlock == nil, node.foreignFilesOwner == nil {
-            facts.insert(.init(.neutral, "minus.circle", tx("Can’t delete", "No se puede borrar"),
-                               tx("It contains another worktree or is outside local storage.",
-                                  "Contiene otro worktree o está fuera del disco local.")), at: isLocked ? 1 : 0)
+        if let statusBlock { facts.insert(WorktreeObstacle.status(statusBlock).status, at: 0) }
+        if let obstacle = deletionObstacle?.status {
+            facts.removeAll { $0.detail == obstacle.detail }
+            facts.insert(obstacle, at: 0)
         }
         if facts.first?.label.isEmpty != false {
             facts.insert(.unverified(tx("Git could not confirm what this worktree contains.", "Git no pudo comprobar qué contiene este worktree.")), at: 0)
@@ -234,9 +266,6 @@ extension WorktreeRow {
                                tx("Its files couldn’t be checked, so Cala won’t delete it.",
                                   "No se pudieron comprobar sus archivos, así que Cala no lo borrará."), kind: .loss))
         }
-        if !node.ownershipVerified && node.otherOwner == nil && node.identity != nil {
-            facts.append(.unverified(tx("Couldn’t check who owns the repository.", "No se pudo comprobar de quién es el repositorio.")))
-        }
         let issues = [inventoryIssue, node.verificationIssue].compactMap { $0 }
         for issue in issues {
             facts.append(.unverified(issue.cleanupDetail, label: issue.cause == .timeout
@@ -249,10 +278,6 @@ extension WorktreeRow {
         }
         if sizeUnavailable {
             facts.append(.unverified(tx("Couldn’t measure its size.", "No se pudo medir cuánto ocupa."), label: tx("Not measured", "Sin medir")))
-        }
-        if usageUnknown {
-            facts.append(.unverified(tx("Couldn’t check which apps use it.", "No se pudo comprobar qué apps lo usan."),
-                                     label: tx("Use not checked", "Uso sin comprobar")))
         }
         if lastActivity == nil {
             facts.append(.unverified(tx("Couldn’t tell when it was last used.", "No se pudo saber cuándo se usó por última vez."),
@@ -313,7 +338,7 @@ extension CleanupRow {
             facts.append(.unverified(tx("File use could not be checked.", "No se pudo comprobar el uso de los archivos."),
                                      label: tx("May be in use", "Puede estar en uso")))
         }
-        if let blockedReason {
+        if let blockedReason = blockedReason ?? (deletionObstacle == nil || !facts.isEmpty ? nil : deletionObstacle) {
             let shared = source == .toolCaches && blockedReason == ToolCacheSource.sharedStore
             facts.append(.init(.neutral, "minus.circle", shared ? tx("Shared", "Compartida") : tx("Unavailable", "No disponible"),
                                blockedReason))

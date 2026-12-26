@@ -9,9 +9,10 @@ import Foundation
 /// - `run`: written when a cleanup starts. `app {version, build}`, `account`, `tab`, `conversationFilter`,
 ///   `rows [{id, title, source, filter}]`, `worktrees [{id, title}]`, `selection {items, estimatedBytes, incomplete}`.
 /// - `item`: one per item processed. `id`, `title`, `source`, `kind`, `paths`, `estimatedBytes`, `freedBytes`,
-///   `result` (deleted | partial | kept | failed | skipped), `reason`, `elapsedSeconds`, `closedProcesses`,
+///   `result` (deleted | partial | kept | failed | skipped), `reason`, `elapsedSeconds`, `phaseSeconds`, `closedProcesses`,
 ///   `closedApps` and, for conversation rows, `conversations [{id, source, paths, lastActivity, bytes, freedBytes,
-///   result, reason, threadIds, codexDelete {id, exitCode}}]` (one entry per conversation).
+///   result, reason, threadIds, codexDelete {id, exitCode}}]` (one entry per copy of a conversation, which its id and first path identify; `result` is `unknown` when
+///   the source never said what happened to it).
 /// - `end`: totals, elapsed time, free space before and after, and the apps Cala reopened.
 ///
 /// Writing happens on a private serial queue and never throws into the deletion: if the file cannot be written the
@@ -154,9 +155,19 @@ final class CleanupHistory: @unchecked Sendable {
             var info: ItemInfo
             var started: Date
             var conversations: [Conversation]
-            var conversationIndices: [String: Int]
+            /// The same conversation can sit in two project folders, so one id can have several entries.
+            var conversationIndices: [String: [Int]]
+            var reported = Set<Int>()
             var processes: [Int32: String] = [:]
             var apps: [String] = []
+
+            func index(of conversation: Conversation) -> Int? {
+                guard let entries = conversationIndices[conversation.id] else { return nil }
+                guard let path = conversation.paths.first else { return entries.first }
+                if let exact = entries.first(where: { conversations[$0].paths.first == path }) { return exact }
+                if let shared = entries.first(where: { !Set(conversations[$0].paths).isDisjoint(with: conversation.paths) }) { return shared }
+                return entries.count == 1 && !reported.contains(entries[0]) ? entries[0] : nil
+            }
         }
         private var pending: Pending?
         private var logged = Set<String>()
@@ -183,26 +194,31 @@ final class CleanupHistory: @unchecked Sendable {
 
         func beginItem(_ info: ItemInfo) {
             lock.withLock {
-                let indices = Dictionary(info.conversations.enumerated().map { ($0.element.id, $0.offset) },
-                                         uniquingKeysWith: { first, _ in first })
-                pending = Pending(info: info, started: history.clock(), conversations: info.conversations, conversationIndices: indices)
+                let conversations = CleanupHistory.unique(info.conversations)
+                let indices = Dictionary(grouping: conversations.indices, by: { conversations[$0].id })
+                pending = Pending(info: info, started: history.clock(), conversations: conversations, conversationIndices: indices)
             }
         }
+
+        /// The item in progress will run later, or never started for real: write nothing about it now.
+        func abandonItem() { lock.withLock { pending = nil } }
 
         /// The outcome of one conversation of the item in progress.
         func noteConversation(_ conversation: Conversation) {
             lock.withLock {
                 guard pending != nil else { return }
-                if let index = pending!.conversationIndices[conversation.id] {
+                if let index = pending!.index(of: conversation) {
                     let previous = pending!.conversations[index]
                     var merged = conversation
                     if merged.paths.isEmpty { merged.paths = previous.paths }
                     if merged.lastActivity == nil { merged.lastActivity = previous.lastActivity }
                     if merged.bytes == nil { merged.bytes = previous.bytes }
                     pending!.conversations[index] = merged
+                    pending!.reported.insert(index)
                 } else {
                     let index = pending!.conversations.count
-                    pending!.conversationIndices[conversation.id] = index
+                    pending!.conversationIndices[conversation.id, default: []].append(index)
+                    pending!.reported.insert(index)
                     pending!.conversations.append(conversation)
                 }
             }
@@ -225,7 +241,7 @@ final class CleanupHistory: @unchecked Sendable {
         }
 
         /// Writes the `item` record for the item in progress. `result`: deleted, partial, kept or failed.
-        func finishItem(result: String, freedBytes: Int64, reason: String?) {
+        func finishItem(result: String, freedBytes: Int64, reason: String?, phases: [String: TimeInterval]? = nil) {
             let resolved: Pending? = lock.withLock {
                 guard let current = pending else { return nil }
                 pending = nil
@@ -236,7 +252,7 @@ final class CleanupHistory: @unchecked Sendable {
                 resolved.conversations = current.conversations.map { conversation in
                     var conversation = conversation
                     if conversation.result == nil {
-                        conversation.result = result == "deleted" ? "deleted" : result == "partial" ? "kept" : result
+                        conversation.result = result == "partial" ? "unknown" : result
                         conversation.reason = conversation.reason ?? reason
                     }
                     conversationCounts[conversation.result ?? result, default: 0] += 1
@@ -253,7 +269,7 @@ final class CleanupHistory: @unchecked Sendable {
                     "kind": current.info.kind, "paths": current.info.paths,
                     "estimatedBytes": current.info.estimatedBytes, "freedBytes": max(0, freedBytes),
                     "result": result, "reason": reason,
-                    "elapsedSeconds": max(0, now.timeIntervalSince(current.started)),
+                    "elapsedSeconds": max(0, now.timeIntervalSince(current.started)), "phaseSeconds": phases,
                     "closedProcesses": current.processes.isEmpty ? nil
                         : current.processes.sorted { $0.key < $1.key }.prefix(100).map { ["pid": Int($0.key), "name": $0.value] as [String: Any] },
                     "closedApps": current.apps.isEmpty ? nil : current.apps,
@@ -263,6 +279,8 @@ final class CleanupHistory: @unchecked Sendable {
 
         /// An item that never started (canceled, or an earlier item stopped the run).
         func skipItem(_ info: ItemInfo, reason: String?) {
+            var info = info
+            info.conversations = CleanupHistory.unique(info.conversations)
             let shouldWrite: Bool = lock.withLock {
                 guard !logged.contains(info.id), pending?.info.id != info.id else { return false }
                 logged.insert(info.id)
@@ -312,6 +330,12 @@ final class CleanupHistory: @unchecked Sendable {
                 ], sync: true)
             }
         }
+    }
+
+    /// One entry per copy: the same id under the same path is listed once.
+    fileprivate static func unique(_ conversations: [Conversation]) -> [Conversation] {
+        var seen = Set<String>()
+        return conversations.filter { seen.insert($0.id + "\n" + ($0.paths.first ?? "")).inserted }
     }
 
     fileprivate static func add(_ a: Int64, _ b: Int64) -> Int64 {

@@ -165,9 +165,9 @@ final class CleanupHistoryTests: XCTestCase {
         let delete = try XCTUnwrap(list[1]["codexDelete"] as? [String: Any])
         XCTAssertEqual(delete["id"] as? String, "bbbb")
         XCTAssertEqual(delete["exitCode"] as? Int, 1)
-        XCTAssertEqual(list[2]["result"] as? String, "kept", "a conversation nobody reported on is kept in a partial item")
+        XCTAssertEqual(list[2]["result"] as? String, "unknown", "nobody said what happened to it, so the record does not guess")
         let end = try XCTUnwrap(lines.last)
-        XCTAssertEqual(end["conversationResults"] as? [String: Int], ["deleted": 1, "failed": 1, "kept": 1])
+        XCTAssertEqual(end["conversationResults"] as? [String: Int], ["deleted": 1, "failed": 1, "unknown": 1])
     }
 
     func testRecordsOlderThan90DaysAreDroppedOncePerRun() throws {
@@ -266,7 +266,7 @@ final class CleanupHistoryTests: XCTestCase {
         run.finish(deleted: true, bytes: 7, reason: nil)
         run.markPendingNotExecuted(reason: "Stopped.")
         let result = CleanupResult(freed: 7, browserIssues: [], skipped: 2)
-        run.complete(.init(result: result, removedWorktrees: [], processedOfferIDs: [], discovery: nil))
+        run.complete(.init(result: result, removedWorktrees: [], processedOfferIDs: [], diskChange: 7))
         history.flush()
 
         let lines = try records(history.url)

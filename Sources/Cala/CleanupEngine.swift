@@ -124,6 +124,8 @@ struct BrowserCleanupIssue: Hashable {
             return tx("\(name) didn’t quit. Its cache wasn’t cleaned.", "\(name) no se cerró; no se limpió")
         }
     }
+
+    var nextStep: String { CleanupNextStep.quit(name).text }
 }
 
 /// Something other than the owner can push Cala's cleanup window behind other apps while the result is
@@ -199,8 +201,18 @@ enum BrowserPreparation {
 
 protocol BrowserCleanupHandling {
     func prepare(_ row: CleanupRow, _ context: CleanupContext) -> BrowserPreparation
+    /// Asks the approved browsers to quit and returns at once, so they close while other rows are deleted.
+    func beginQuitting(_ rows: [CleanupRow], _ context: CleanupContext)
+    /// One more bounded wait, after everything else, for browsers that were still quitting when `prepare` gave up.
+    /// It never asks them to quit again. Returns the rows whose browser is now closed.
+    func waitForLateQuits(_ rows: [CleanupRow], _ context: CleanupContext, atMost limit: TimeInterval) -> [CleanupRow]
     func isRunning(_ row: CleanupRow, _ context: CleanupContext) -> Bool
     func reopen()
+}
+
+extension BrowserCleanupHandling {
+    func beginQuitting(_ rows: [CleanupRow], _ context: CleanupContext) {}
+    func waitForLateQuits(_ rows: [CleanupRow], _ context: CleanupContext, atMost limit: TimeInterval) -> [CleanupRow] { rows }
 }
 
 /// Coordinates discovery, measurement, and execution across cleanup sources.
@@ -509,16 +521,18 @@ final class CleanupEngine {
                          browsers: BrowserCleanupHandling? = nil,
                          shouldStart: ((CleanupRow) -> Bool)? = nil,
                          progress: ((CleanupDeletionUpdate) -> Void)? = nil,
+                         didPostpone: ((CleanupRow) -> Void)? = nil,
                          didFinish: ((Execution) -> Void)? = nil,
                          didChangeDiscovery: ((UUID, UUID) -> Void)? = nil) -> [Execution] {
         execute(rows, ctx, measureOutcome: true, browsers: browsers, shouldStart: shouldStart,
-                progress: progress, didFinish: didFinish, didChangeDiscovery: didChangeDiscovery)
+                progress: progress, didPostpone: didPostpone, didFinish: didFinish, didChangeDiscovery: didChangeDiscovery)
     }
 
     private func execute(_ rows: [CleanupRow], _ ctx: CleanupContext, measureOutcome: Bool,
                          browsers: BrowserCleanupHandling? = nil,
                          shouldStart: ((CleanupRow) -> Bool)? = nil,
                          progress: ((CleanupDeletionUpdate) -> Void)? = nil,
+                         didPostpone: ((CleanupRow) -> Void)? = nil,
                          didFinish: ((Execution) -> Void)? = nil,
                          didChangeDiscovery: ((UUID, UUID) -> Void)? = nil) -> [Execution] {
         performLock.lock()
@@ -532,12 +546,12 @@ final class CleanupEngine {
         }
         var refreshedProjects: [DiscoveredProject]?
         func performRow(_ row: CleanupRow, refreshedProjects: inout [DiscoveredProject]?) -> Execution {
-            func skipped(_ problem: String) -> Execution {
-                .init(result: .init(rowID: row.id, done: false, problems: [problem]))
+            func skipped(_ problem: String, _ next: CleanupNextStep = .scanAgain) -> Execution {
+                .init(result: .init(rowID: row.id, done: false, problems: [problem], nextStep: next.text))
             }
             func browserSkipped(_ reason: BrowserCleanupIssue.Reason) -> Execution {
                 let issue = BrowserCleanupIssue(name: row.title, reason: reason)
-                var execution = skipped(issue.message)
+                var execution = skipped(issue.message, .quit(row.title))
                 execution.browserIssue = issue
                 return execution
             }
@@ -566,7 +580,8 @@ final class CleanupEngine {
                 CleanupFS.owner(of: $0, lookup: ctx.entryOwner)
             }.map { $0 != getuid() } == true
             func kept(_ message: String) -> Execution {
-                .init(result: .init(rowID: row.id, done: false, problems: [message], deletionWasBlocked: true))
+                .init(result: .init(rowID: row.id, done: false, problems: [message],
+                                    nextStep: CleanupNextStep.after(message).text, deletionWasBlocked: true))
             }
             if foreignRoot { return kept(CleanupFS.foreignFilesMessage) }
             for path in operationRoots {
@@ -595,7 +610,7 @@ final class CleanupEngine {
             if context.browserIsRunning == nil {
                 context.runningApps = ctx.refreshRunningApps()
                 if let reason = row.appBlockReason(context.runningApps) {
-                    return row.source == .browsers ? browserSkipped(.opened) : skipped(reason)
+                    return row.source == .browsers ? browserSkipped(.opened) : skipped(reason, .closeApps)
                 }
             }
             let roots = CleanupRules.preparedSelectionRoots(row)
@@ -607,11 +622,11 @@ final class CleanupEngine {
                 checksUsePerConversation = false
             }
             if !checksUsePerConversation, let capture = context.liveUsage, !roots.isEmpty {
-                let inUse = tx("In use or could not verify use. This item was kept.",
-                               "Está en uso o no se pudo comprobar su uso. Se conservó este elemento.")
-                guard let snapshot = capture(), !snapshot.ownInspectionFailed,
-                      context.approvedSharedAccess.matches(operationRoots, usage: snapshot, home: context.home) else {
-                    return skipped(row.title + ": " + inUse)
+                guard let snapshot = capture(), !snapshot.ownInspectionFailed else {
+                    return skipped(row.title + ": " + CleanupUse.notChecked)
+                }
+                guard context.approvedSharedAccess.matches(operationRoots, usage: snapshot, home: context.home) else {
+                    return skipped(row.title + ": " + CleanupRow.sharedUseWarning)
                 }
                 let current = row.users(in: snapshot, roots: roots)
                 // Conversations never close Codex, Claude Code or any other process: open ones are kept.
@@ -621,14 +636,18 @@ final class CleanupEngine {
                 // Codex conversations are checked again one by one right before each delete:
                 // an open conversation is kept there, and the others are still deleted.
                 if !current.isEmpty, !canClose, row.conversationItems == nil {
-                    return skipped(row.title + ": " + inUse)
+                    return skipped(row.title + ": " + CleanupUse.inUse(by: current), .closeApps)
                 }
                 if !current.isEmpty, canClose {
                     if context.browserIsRunning?() == true { return browserSkipped(.opened) }
                     if context.browserIsRunning == nil, let reason = row.appBlockReason(ctx.refreshRunningApps()) {
-                        return row.source == .browsers ? browserSkipped(.opened) : skipped(reason)
+                        return row.source == .browsers ? browserSkipped(.opened) : skipped(reason, .closeApps)
                     }
-                    guard WorktreeProcessUsage.terminate(current) else { return skipped(row.title + ": " + inUse) }
+                    progress?(.phase(.closing))
+                    guard WorktreeProcessUsage.terminate(current) else {
+                        return skipped(row.title + ": " + CleanupUse.notClosed(current), .closeApps)
+                    }
+                    progress?(.phase(.checking))
                 }
             }
             guard measureOutcome else { return .init(result: source.perform(row, context)) }
@@ -647,12 +666,35 @@ final class CleanupEngine {
             return left == right ? $0.offset < $1.offset : left < right
         }
         var results: [Execution] = []
-        for (_, row) in ordered {
-            guard shouldStart?(row) != false else { break }
-            let execution = performRow(row, refreshedProjects: &refreshedProjects)
-            results.append(execution)
-            didFinish?(execution)
+        func run(_ rows: [CleanupRow], prepare: ((CleanupRow) -> Void)? = nil, postpone: ((CleanupRow) -> Void)? = nil) -> Bool {
+            for row in rows {
+                guard shouldStart?(row) != false else { return false }
+                prepare?(row)
+                let execution = performRow(row, refreshedProjects: &refreshedProjects)
+                if let postpone, execution.browserIssue?.reason == .timedOut {
+                    postpone(row)
+                    didPostpone?(row)
+                    continue
+                }
+                results.append(execution)
+                didFinish?(execution)
+            }
+            return true
         }
+        let queue = ordered.map(\.element)
+        // Only for rows this run can still delete: a stale selection must not close anything.
+        let closing = queue.filter { row in
+            row.source == .browsers && row.isSelectable && row.operation != .none
+                && (row.discovery.map { $0.home == ctx.home && $0.generation == approvedPass } ?? true)
+        }
+        if !closing.isEmpty, !ctx.isCancelled() { browsers?.beginQuitting(closing, ctx) }
+        var late: [CleanupRow] = []
+        guard run(queue, postpone: { late.append($0) }), !late.isEmpty else { return results }
+        // Still quitting after its turn. Everything else is done, so give the browsers one last shared wait.
+        let deadline = ProcessInfo.processInfo.systemUptime + CleanupLimits.lateBrowserQuit
+        _ = run(late, prepare: { row in
+            _ = browsers?.waitForLateQuits([row], ctx, atMost: max(0, deadline - ProcessInfo.processInfo.systemUptime))
+        })
         return results
     }
 
@@ -723,6 +765,8 @@ final class CleanupEngine {
     private static func executionOrder(_ row: CleanupRow) -> (Int, Int) {
         let rank = priority[row.source]!
         if row.source == .xcode { return (4, rank) }
+        // Last, so a browser stays closed for as short a time as possible.
+        if row.source == .browsers { return (6, rank) }
         // Removing a stopped container can make additional volumes and images unused.
         // Keep them outside the current prune by handling containers last.
         if row.source == .docker { return (3, row.id == "docker:containers" ? 1 : 0) }
@@ -750,19 +794,60 @@ final class CleanupEngine {
 /// Debounces changes and measures selected paths together, preserving each offer's exclusions.
 final class CleanupSelectionEstimator {
     private typealias Root = DiskEstimate.Root
-    private let measure: ([Root]) -> Int64
+    /// Replaces the measurement in tests.
+    private let measure: (([Root]) -> Int64)?
     private let queue = DispatchQueue(label: "cala.cleanup.selection", qos: .userInitiated)
     private let lock = NSLock()
     private var pending: DispatchWorkItem?
     private var generation = 0
     private var memo: [[Root]: Int64] = [:]
+    /// Every folder is walked once per scan. A change of selection only adds what is already known.
+    private var surveys: [Root: DiskEstimate.Survey] = [:]
     private var discovery: UUID?
 
-    init(measure: @escaping ([String]) -> Int64 = DiskEstimate.reclaimable(roots:)) {
-        self.measure = { roots in
-            if roots.allSatisfy({ $0.excluding.isEmpty }) { return measure(roots.map(\.path)) }
-            return DiskEstimate.reclaimable(selection: roots, isCancelled: { DiskEstimate.cancellation?() ?? false })
+    init(measure: (([String]) -> Int64)? = nil) {
+        self.measure = measure.map { measure in
+            { roots in
+                if roots.allSatisfy({ $0.excluding.isEmpty }) { return measure(roots.map(\.path)) }
+                return DiskEstimate.reclaimable(selection: roots, isCancelled: { DiskEstimate.cancellation?() ?? false })
+            }
         }
+    }
+
+    /// What deleting each measured folder alone gives back, and whether it shares blocks with files outside.
+    var measuredFolders: [String: (bytes: Int64, shared: Bool)] {
+        let known = lock.withLock { surveys }
+        var result: [String: (bytes: Int64, shared: Bool)] = [:]
+        for (root, survey) in known where root.excluding.isEmpty && survey.complete {
+            result[root.path] = (survey.reclaimable, survey.isShared)
+        }
+        return result
+    }
+
+    private func survey(_ roots: [Root], request: Int) -> Int64 {
+        let isCancelled = { !self.isCurrent(request) }
+        let paths = roots.map(\.path)
+        let nested = roots.contains { root in
+            paths.contains { $0 != root.path && root.path.hasPrefix($0 == "/" ? "/" : $0 + "/") }
+        } || Set(paths).count < paths.count
+        // Folders inside each other must be walked together to count their files once.
+        if nested { return DiskEstimate.reclaimable(selection: roots, isCancelled: isCancelled) }
+        let missing = lock.withLock { roots.filter { surveys[$0] == nil } }
+        var next = 0
+        let turn = NSLock()
+        DispatchQueue.concurrentPerform(iterations: min(CleanupLimits.parallelMeasures, missing.count)) { _ in
+            while !isCancelled(), let root = turn.withLock({ () -> Root? in
+                guard next < missing.count else { return nil }
+                defer { next += 1 }
+                return missing[next]
+            }), let found = DiskEstimate.survey([root], isCancelled: isCancelled) {
+                lock.withLock { if generation == request { surveys[root] = found } }
+            }
+        }
+        guard !isCancelled() else { return 0 }
+        var total = DiskEstimate.Survey()
+        for survey in lock.withLock({ roots.compactMap { surveys[$0] } }) { total.add(survey) }
+        return total.reclaimable
     }
 
     fileprivate func invalidate(discovery: UUID) {
@@ -771,6 +856,7 @@ final class CleanupSelectionEstimator {
         generation += 1
         pending?.cancel()
         memo.removeAll()
+        surveys.removeAll()
         self.discovery = discovery
     }
 
@@ -805,8 +891,9 @@ final class CleanupSelectionEstimator {
             }
             let roots = Self.canonical(selection)
             guard self.isCurrent(request) else { return }
-            let exact = DiskEstimate.cancellationState.withValue({ !self.isCurrent(request) }) {
-                self.cached(roots) ?? (roots.isEmpty ? 0 : self.measure(roots))
+            let isCancelled = { !self.isCurrent(request) }
+            let exact = DiskEstimate.cancellationState.withValue(isCancelled) {
+                self.cached(roots) ?? (roots.isEmpty ? 0 : self.measure?(roots) ?? self.survey(roots, request: request))
             }
             self.lock.lock()
             if self.generation == request { self.memo[roots] = exact }

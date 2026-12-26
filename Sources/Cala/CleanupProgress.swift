@@ -182,9 +182,127 @@ struct CleanupDeletionBreakdown: Equatable {
     }
 
     var selected: Estimate
+    /// What Cala's deletions gave back. Never the change of the whole disk, which other apps also move.
     var deleted: Int64
     var retained = Estimate()
     var pending = Estimate()
+    /// Deleted inside Docker, whose virtual machine returns the space on its own schedule.
+    var later: Int64 = 0
+
+    /// Promised but neither recovered nor kept. Negative when more came back than promised.
+    var difference: Int64 {
+        guard !selected.incomplete, !retained.incomplete, !pending.incomplete else { return 0 }
+        return selected.bytes - deleted - retained.bytes - pending.bytes - later
+    }
+
+    /// The same figures rounded together, so what the sheet shows adds up to the last digit.
+    var rounded: Self {
+        guard !selected.incomplete, !retained.incomplete, !pending.incomplete else { return self }
+        let unit: Int64 = selected.bytes >= 1_000_000_000 ? 10_000_000 : selected.bytes >= 1_000_000 ? 100_000 : 1_000
+        let gap = abs(difference) < unit ? 0 : difference
+        let left = (selected.bytes + unit / 2) / unit + (max(0, -gap) + unit / 2) / unit
+        let parts = [deleted, retained.bytes, pending.bytes, later, max(0, gap)]
+        // A part too small for the unit keeps its own figure instead of showing as nothing.
+        var units = parts.map { $0 < unit ? 0 : $0 / unit }
+        let order = parts.indices.filter { parts[$0] >= unit }.sorted { parts[$0] % unit > parts[$1] % unit }
+        let small = parts.reduce(0) { $0 + ($1 < unit ? $1 : 0) }
+        var missing = left - (small + unit / 2) / unit - units.reduce(0, +)
+        while missing > 0, !order.isEmpty {
+            for index in order where missing > 0 { units[index] += 1; missing -= 1 }
+        }
+        while missing < 0, let index = units.indices.max(by: { units[$0] < units[$1] }), units[index] > 0 {
+            units[index] -= 1
+            missing += 1
+        }
+        func shown(_ index: Int) -> Int64 { parts[index] < unit ? parts[index] : units[index] * unit }
+        var result = self
+        result.selected.bytes = selected.bytes < unit ? selected.bytes : (selected.bytes + unit / 2) / unit * unit
+        result.deleted = shown(0)
+        result.retained.bytes = shown(1)
+        result.pending.bytes = shown(2)
+        result.later = shown(3)
+        result.shownDifference = gap > 0 ? units[4] * unit : -((max(0, -gap) + unit / 2) / unit * unit)
+        return result
+    }
+
+    /// Only set by `rounded`.
+    private(set) var shownDifference: Int64 = 0
+
+    struct Line: Equatable {
+        let title: String
+        let size: String
+        var note: String? = nil
+    }
+
+    var lines: [Line] {
+        let shown = rounded
+        var lines = [Line(title: tx("Selected", "Seleccionado"), size: shown.selected.text),
+                     Line(title: tx("Deleted", "Borrado"), size: diskBytes(shown.deleted))]
+        if retained.bytes > 0 || retained.incomplete { lines.append(.init(title: tx("Kept", "Conservado"), size: shown.retained.text)) }
+        if pending.bytes > 0 || pending.incomplete { lines.append(.init(title: tx("Not run", "Sin ejecutar"), size: shown.pending.text)) }
+        if later > 0 {
+            lines.append(.init(title: tx("Deleted in Docker", "Borrado en Docker"), size: diskBytes(shown.later),
+                               note: CleanupText.dockerSpaceDelay.text()))
+        }
+        if shown.shownDifference > 0 {
+            lines.append(.init(title: tx("Not recovered", "Sin recuperar"), size: diskBytes(shown.shownDifference),
+                               note: tx("Those files changed after the scan, or share their space with files that stay.",
+                                        "Esos archivos cambiaron después del análisis o comparten su espacio con otros que se quedan.")))
+        } else if shown.shownDifference < 0 {
+            lines.append(.init(title: tx("Recovered on top", "Recuperado de más"), size: diskBytes(-shown.shownDifference),
+                               note: tx("There was more than the scan measured.", "Había más de lo que midió el análisis.")))
+        }
+        return lines
+    }
+}
+
+/// Works out what a deletion gave back. Deleting a file whose blocks also belong to another one frees nothing,
+/// so folders that share space are measured right before and, when something stayed, right after.
+struct CleanupRecoveredSpace {
+    struct Before {
+        let roots: [String]
+        let bytes: Int64
+        let shared: Bool
+    }
+
+    /// Folders already measured for the selection.
+    var known: [String: (bytes: Int64, shared: Bool)] = [:]
+
+    /// Nil when there is nothing to measure, so the deletion's own count stands.
+    func before(_ roots: [String]) -> Before? {
+        guard !roots.isEmpty else { return nil }
+        let measured = roots.compactMap { known[$0] }
+        if measured.count == roots.count, measured.allSatisfy({ !$0.shared }) {
+            return .init(roots: roots, bytes: measured.reduce(0) { $0 + $1.bytes }, shared: false)
+        }
+        var info = stat()
+        guard roots.allSatisfy({ lstat($0, &info) == 0 }), let survey = Self.survey(roots), survey.complete else { return nil }
+        return .init(roots: roots, bytes: survey.reclaimable, shared: survey.isShared)
+    }
+
+    func recovered(recorded: Int64?, done: Bool, before: Before?) -> Int64 {
+        guard let before, before.shared || (done && recorded == nil) else { return max(0, recorded ?? 0) }
+        if done, let recorded { return min(max(0, recorded), before.bytes) }
+        if recorded == 0 || (!done && recorded == nil) { return 0 }
+        let freed = max(0, before.bytes - (Self.survey(before.roots)?.reclaimable ?? before.bytes))
+        return min(recorded ?? freed, freed)
+    }
+
+    static func survey(_ roots: [String]) -> DiskEstimate.Survey? {
+        DiskEstimate.survey(roots.map { .init(path: $0, excluding: []) }, isCancelled: { false })
+    }
+
+    /// What each folder that stayed still takes, counting space they share only once.
+    static func remaining(_ items: [(id: String, roots: [String])]) -> [String: Int64] {
+        var total = DiskEstimate.Survey(), previous: Int64 = 0, result: [String: Int64] = [:]
+        for item in items {
+            guard let survey = survey(item.roots) else { continue }
+            total.add(survey)
+            result[item.id] = total.reclaimable - previous
+            previous = total.reclaimable
+        }
+        return result
+    }
 }
 
 /// The deletion worker records every transition. The sheet samples the latest state.
@@ -194,6 +312,8 @@ final class CleanupDeletionRun: @unchecked Sendable {
         let name: String
         let path: String?
         var estimatedBytes: Int64? = nil
+        /// Docker returns the space later, from inside its virtual machine.
+        var recoversLater = false
         /// What the cleanup history records for this item. Without it the history uses the fields above.
         var history: CleanupHistory.ItemInfo? = nil
 
@@ -221,6 +341,8 @@ final class CleanupDeletionRun: @unchecked Sendable {
         let result: CleanupResult
         let removedWorktrees: Set<String>
         let processedOfferIDs: [String]
+        /// How the free space of the whole disk moved meanwhile. Only for the history: other apps write too.
+        var diskChange: Int64? = nil
         var discovery: (previous: UUID, current: UUID)? = nil
     }
 
@@ -229,7 +351,12 @@ final class CleanupDeletionRun: @unchecked Sendable {
         let selectedEstimate: CleanupDeletionBreakdown.Estimate
         var states: [String: State] = [:]
         var deletedBytes: [String: Int64] = [:]
+        var nextSteps: [String: String] = [:]
+        /// Measured after the cleanup for what stayed and shares its space.
+        var remainingBytes: [String: Int64] = [:]
         var current: Item?
+        var currentBytes: Int64 = 0
+        var currentTotal: Int64 = 0
         var deleted = 0
         var partial = 0
         var notExecuted = 0
@@ -245,7 +372,53 @@ final class CleanupDeletionRun: @unchecked Sendable {
         func state(for item: Item) -> State { states[item.id] ?? .pending }
 
         func remainingEstimate(for item: Item) -> Int64? {
-            item.estimatedBytes.map { max(0, $0 - (deletedBytes[item.id] ?? 0)) }
+            remainingBytes[item.id] ?? item.estimatedBytes.map { max(0, $0 - (deletedBytes[item.id] ?? 0)) }
+        }
+
+        /// What the owner can do about an item that is still there.
+        func nextStep(for item: Item) -> String? {
+            switch state(for: item) {
+            case .kept: return nextSteps[item.id] ?? CleanupNextStep.scanAgain.text
+            case .failed, .partial: return nextSteps[item.id] ?? CleanupNextStep.tryAgain.text
+            default: return nil
+            }
+        }
+
+        /// Items that need the owner's attention come first.
+        var reportOrder: [Item] {
+            func rank(_ item: Item) -> Int {
+                switch state(for: item) {
+                case .failed: return 0
+                case .partial: return 1
+                case .kept: return 2
+                case .notExecuted: return 3
+                case .deleted: return 5
+                default: return 4
+                }
+            }
+            return items.enumerated().sorted { (rank($0.element), $0.offset) < (rank($1.element), $1.offset) }.map(\.element)
+        }
+
+        /// Progress by size, so one large folder does not look stuck and many small ones do not look finished.
+        var fraction: Double {
+            let known = items.compactMap(\.estimatedBytes)
+            let usual = Double(max(1, known.isEmpty ? 1 : known.reduce(0, { CleanupDeletionBreakdown.Estimate.sum($0, $1) }) / Int64(known.count)))
+            var total = 0.0, done = 0.0
+            for item in items {
+                // Even an empty item takes a check, so it moves the bar a little.
+                let weight = max(item.estimatedBytes.map(Double.init) ?? usual, usual / 50)
+                total += weight
+                switch state(for: item) {
+                case .pending: break
+                case let .running(_, files):
+                    let size = currentTotal > 0 ? currentTotal : item.estimatedBytes ?? 0
+                    let byBytes = size > 0 ? Double(currentBytes) / Double(size) : 0
+                    let byFiles = files.map { $0.total > 0 ? Double($0.deleted) / Double($0.total) : 0 } ?? 0
+                    done += weight * min(1, currentBytes > 0 ? byBytes : byFiles)
+                default: done += weight
+                }
+            }
+            return total > 0 ? min(1, done / total) : 0
         }
 
         var breakdown: CleanupDeletionBreakdown {
@@ -254,7 +427,8 @@ final class CleanupDeletionRun: @unchecked Sendable {
                 switch state(for: item) {
                 case .kept, .failed, .partial, .notExecuted: totals.retained.add(remainingEstimate(for: item))
                 case .pending, .running: totals.pending.add(remainingEstimate(for: item))
-                case .deleted: break
+                case .deleted:
+                    if item.recoversLater { totals.later = CleanupDeletionBreakdown.Estimate.sum(totals.later, remainingEstimate(for: item) ?? 0) }
                 }
             }
             return totals
@@ -309,10 +483,33 @@ final class CleanupDeletionRun: @unchecked Sendable {
                   latest.state(for: item) == .pending else { return false }
             active = Active(item: item, started: clock())
             latest.current = item
+            latest.currentBytes = 0
+            latest.currentTotal = 0
             latest.states[item.id] = .running(.checking, nil)
             revision += 1
             history?.beginItem(item.historyInfo)
             return true
+        }
+    }
+
+    /// Puts the current item back in the queue. Only valid while nothing of it has been deleted.
+    func abandon() {
+        lock.withLock {
+            guard let item = active?.item else { return }
+            active = nil
+            latest.states[item.id] = nil
+            latest.current = nil
+            latest.currentBytes = 0
+            latest.currentTotal = 0
+            revision += 1
+            history?.abandonItem()
+        }
+    }
+
+    func setRemaining(_ bytes: [String: Int64]) {
+        lock.withLock {
+            latest.remainingBytes.merge(bytes) { $1 }
+            revision += 1
         }
     }
 
@@ -325,6 +522,10 @@ final class CleanupDeletionRun: @unchecked Sendable {
                 active?.phases.append((phase, clock() - current.started))
             case let .filesDeleted(deleted, total):
                 active?.files = Files(deleted: deleted, total: total)
+            case let .bytesDeleted(bytes, total):
+                latest.currentTotal = max(latest.currentTotal, total)
+                let limit = latest.currentTotal > 0 ? latest.currentTotal : Int64.max
+                latest.currentBytes = max(latest.currentBytes, min(max(0, bytes), limit))
             }
             if let active { latest.states[item.id] = .running(active.phase, active.files) }
             revision += 1
@@ -332,7 +533,7 @@ final class CleanupDeletionRun: @unchecked Sendable {
     }
 
     func finish(deleted: Bool, bytes: Int64, reason: String?, kept: Bool? = nil,
-                partial: CleanupPartialDeletion? = nil) {
+                partial: CleanupPartialDeletion? = nil, nextStep: String? = nil) {
         let line: String? = lock.withLock {
             guard let active else { return nil }
             let state: State
@@ -352,7 +553,7 @@ final class CleanupDeletionRun: @unchecked Sendable {
                 logResult = "partial bytes=\(bytes)"
                 historyResult = "partial"
                 historyReason = partial.detail
-            } else if kept ?? (active.phase == .checking) {
+            } else if kept ?? active.phase.isPreparation {
                 state = .kept(reason ?? tx("The item changed or could not be checked.", "El elemento cambió o no se pudo comprobar."))
                 latest.kept += 1
                 logResult = "kept reason=safety check"
@@ -364,6 +565,7 @@ final class CleanupDeletionRun: @unchecked Sendable {
                 historyReason = reason ?? tx("Cala could not complete the operation.", "Cala no pudo completar la operación.")
                 switch active.phase {
                 case .checking: logResult = "failed reason=preparation"
+                case .closing: logResult = "failed reason=closing processes"
                 case .backingUp: logResult = "failed reason=backup creation"
                 case .verifying: logResult = "failed reason=backup verification"
                 case .deleting: logResult = "failed reason=file or tool operation"
@@ -372,10 +574,18 @@ final class CleanupDeletionRun: @unchecked Sendable {
             latest.states[active.item.id] = state
             latest.deletedBytes[active.item.id] = bytes
             latest.freed = CleanupDeletionBreakdown.Estimate.sum(latest.freed, bytes)
+            if !deleted { latest.nextSteps[active.item.id] = nextStep }
             latest.current = nil
+            latest.currentBytes = 0
+            latest.currentTotal = 0
             self.active = nil
             revision += 1
-            history?.finishItem(result: historyResult, freedBytes: bytes, reason: historyReason)
+            var phases: [String: TimeInterval] = [:]
+            for (index, phase) in active.phases.enumerated() {
+                let end = index + 1 < active.phases.count ? active.phases[index + 1].1 : clock() - active.started
+                phases[phase.0.rawValue, default: 0] += max(0, end - phase.1)
+            }
+            history?.finishItem(result: historyResult, freedBytes: bytes, reason: historyReason, phases: phases)
             return Self.logLine(item: active.item, start: active.started,
                                 phases: active.phases, result: logResult, elapsed: clock() - active.started)
         }
@@ -406,7 +616,7 @@ final class CleanupDeletionRun: @unchecked Sendable {
             }
             let fallback = tx("Not run.", "No se ejecutó.")
             for (item, reason) in unrun { history.skipItem(item.historyInfo, reason: reason ?? fallback) }
-            history.end(measuredFreedBytes: completion.result.measured ? completion.result.freed : nil,
+            history.end(measuredFreedBytes: completion.diskChange,
                         canceled: snapshot().cancellationRequested)
         }
         lock.withLock {
@@ -504,37 +714,32 @@ struct CleanupDeletionView: View {
                 Text(tx("Freeing up space…", "Liberando espacio…")).font(.headline)
                 if let current = progress.current, case let .running(phase, files) = progress.state(for: current) {
                     Text(current.name).font(.subheadline.weight(.semibold)).lineLimit(2)
-                    Text(phase.title).font(.callout)
+                    Text(phase.title(item: min(progress.count + 1, progress.items.count), of: progress.items.count))
+                        .font(.callout.monospacedDigit())
                     if let files, files.total > 0 {
-                        ProgressView(value: Double(files.deleted), total: Double(files.total)) {
-                            Text(tx("\(files.deleted) of \(files.total) files deleted",
-                                    "\(files.deleted) de \(files.total) archivos borrados"))
-                                .font(.caption.monospacedDigit())
-                        }
+                        Text(tx("\(files.deleted) of \(files.total) files deleted",
+                                "\(files.deleted) de \(files.total) archivos borrados"))
+                            .font(.caption.monospacedDigit())
                     }
-                } else if progress.count == 0 {
-                    Text(tx("Checking files before deletion…", "Revisando los archivos antes de eliminarlos…"))
-                        .font(.callout)
                 }
-                ProgressView(value: Double(progress.count), total: Double(max(1, progress.items.count))) {
+                ProgressView(value: progress.fraction) {
                     Text(tx("\(progress.count) of \(progress.items.count) done",
                             "\(progress.count) de \(progress.items.count) listos"))
                         .font(.caption.monospacedDigit())
                 }
             }
-            if let result = progress.completion?.result, let breakdown = result.breakdown {
-                let selected = breakdown.selected.text, deleted = diskBytes(breakdown.deleted), kept = breakdown.retained.text
-                let gained = result.measured ? diskBytes(result.freed) : tx("Unavailable", "No disponible")
-                Text(tx("Selected (estimated) \(selected) · Deleted \(deleted) · Kept \(kept) · Free space gained \(gained)",
-                        "Seleccionado (estimado) \(selected) · Borrado \(deleted) · Conservado \(kept) · Espacio libre ganado \(gained)"))
-                    .font(.callout.monospacedDigit())
-                if progress.pending > 0 {
-                    Text(tx("Pending (estimated): \(breakdown.pending.text)", "Pendiente (estimado): \(breakdown.pending.text)"))
-                        .font(.caption)
+            if let breakdown = progress.completion?.result.breakdown {
+                Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 14, verticalSpacing: 4) {
+                    ForEach(breakdown.lines, id: \.title) { line in
+                        GridRow {
+                            Text(line.title)
+                            Text(line.size).gridColumnAlignment(.trailing)
+                            Text(line.note ?? "").font(.caption).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
                 }
-                Text(tx("Free space is measured on disk. Other apps may have written files during cleanup.",
-                        "El espacio libre se mide en el disco. Otras apps pueden haber escrito archivos durante la limpieza."))
-                    .font(.caption).foregroundStyle(.secondary)
+                .font(.callout.monospacedDigit())
             } else {
                 metrics(progress)
             }
@@ -546,12 +751,13 @@ struct CleanupDeletionView: View {
                                 .font(.callout.weight(.medium)).foregroundStyle(.orange)
                         }
                     }
-                    ForEach(progress.items) { item in
+                    ForEach(progress.completion == nil ? progress.items : progress.reportOrder) { item in
                         VStack(alignment: .leading, spacing: 3) {
                             Text(item.name).font(.callout.weight(.medium))
                             Text(stateText(progress.state(for: item), remaining: progress.remainingEstimate(for: item)))
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
+                            if let next = progress.nextStep(for: item) { Text(next).font(.caption) }
                         }
                         .accessibilityElement(children: .combine)
                     }

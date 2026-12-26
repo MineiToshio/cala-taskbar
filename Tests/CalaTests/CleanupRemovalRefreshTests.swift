@@ -141,7 +141,7 @@ final class CleanupRemovalRefreshTests: XCTestCase {
         XCTAssertEqual(model.sizeLabel(xcode)?.total, "≈ " + diskBytes(10_240))
         XCTAssertEqual(model.summary.estimatedFreed, 10_240)
         let result = try XCTUnwrap(model.result)
-        XCTAssertEqual(result.freed, -1000)
+        XCTAssertEqual(result.freed, 10_240)
         XCTAssertEqual(result.breakdown, .init(selected: .init(bytes: 20_480), deleted: 10_240,
                                                 retained: .init(bytes: 10_240)))
     }

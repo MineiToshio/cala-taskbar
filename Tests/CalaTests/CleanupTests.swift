@@ -3,6 +3,12 @@ import AppKit
 @testable import Cala
 
 final class CleanupTests: XCTestCase {
+    override class func setUp() {
+        super.setUp()
+        // Finishing a cleanup asks AppKit which app is in front.
+        _ = NSApplication.shared
+    }
+
     func testStaleTrashSelectionCannotConfirmAnEmptying() {
         let model = CleanupModel()
         model.setSelected("__trash", true)
@@ -35,7 +41,7 @@ final class CleanupTests: XCTestCase {
             return .init(problems: ["Move failed"], deletedBytes: [path: 512])
         }, finished: { completed.fulfill() })
         wait(for: [completed], timeout: 2)
-        XCTAssertEqual(model.result?.freed, 0)
+        XCTAssertEqual(model.result?.freed, 512)
         XCTAssertEqual(model.result?.skipped, 1)
         XCTAssertTrue(try XCTUnwrap(model.result).notes.contains("Move failed"))
         XCTAssertEqual(model.deletionProgress.value?.states[path],
@@ -43,7 +49,7 @@ final class CleanupTests: XCTestCase {
         XCTAssertTrue(wtExists(path))
     }
 
-    func testResultUsesFreeDiskDeltaInsteadOfTheApprovedSize() throws {
+    func testResultReportsWhatWasDeletedNotTheDiskChangeOrTheApprovedSize() throws {
         let sb = try WTSandbox(), path = sb.base + "/done"
         try sb.addWorktree(path, branch: "done")
         let model = CleanupModel()
@@ -57,9 +63,10 @@ final class CleanupTests: XCTestCase {
         model.performRemoval(freeBytes: {
             XCTAssertFalse(Thread.isMainThread)
             return readings.removeFirst()
-        }, runWorktrees: { _ in .init(removed: [row.id]) }, finished: { completed.fulfill() })
+        }, runWorktrees: { _ in .init(removed: [row.id], deletedBytes: [row.id: 1024]) }, finished: { completed.fulfill() })
         wait(for: [completed], timeout: 3)
-        XCTAssertEqual(model.result?.freed, 2000)
+        XCTAssertEqual(model.result?.freed, 1024)
+        XCTAssertEqual(model.deletionProgress.value?.completion?.diskChange, 2000)
         XCTAssertTrue(readings.isEmpty)
     }
 
@@ -757,7 +764,7 @@ final class CleanupTests: XCTestCase {
         XCTAssertTrue(model.selected.isEmpty)
     }
 
-    func testToolWarningsAllowSectionSelectionAndUnavailableRowsAreHidden() throws {
+    func testToolWarningsAllowSectionSelectionAndUnavailableRowsShowTheirReason() throws {
         let model = CleanupModel()
         var npm = offer("toolCaches:npm", source: .toolCaches)
         npm.blockedReason = "Files belong to another user"
@@ -774,8 +781,11 @@ final class CleanupTests: XCTestCase {
         model.filter = .all
         let allTools = try XCTUnwrap(model.visibleSections.first?.children.first)
         XCTAssertEqual(allTools.items.map(\.id), [pnpm.id])
-        XCTAssertNil(allTools.children.last?.inlineDetail)
-        XCTAssertEqual(allTools.children.last?.status?.detail, pnpm.warning)
+        let children = Dictionary(uniqueKeysWithValues: allTools.children.map { ($0.id, $0) })
+        XCTAssertNil(children[pnpm.id]?.inlineDetail)
+        XCTAssertEqual(children[pnpm.id]?.status?.detail, pnpm.warning)
+        XCTAssertNil(children[npm.id]?.item)
+        XCTAssertEqual(children[npm.id]?.status?.detail, npm.blockedReason)
         XCTAssertTrue(model.canToggleAll)
         model.toggleSelection(allTools)
         XCTAssertEqual(model.selectedRows.map(\.id), [pnpm.id])
@@ -963,9 +973,17 @@ final class CleanupTests: XCTestCase {
             model.restoreChoices()
             XCTAssertTrue(model.visibleSections.flatMap(\.items).isEmpty)
             model.filter = .all
-            model.toggleSelection(try XCTUnwrap(model.visibleSections.first?.children.first))
-            XCTAssertEqual(try XCTUnwrap(model.requestRemoval()).count, 1)
-            let outcome = WorktreeRemoval.run(model.worktreePlan, busy: usage, finishedOnly: true)
+            let leaf = try XCTUnwrap(model.visibleSections.first?.children.first)
+            model.toggleSelection(leaf)
+            if kind == "unknown" {
+                // Deletion would refuse it, so it is not offered. The executor still refuses it on its own below.
+                XCTAssertNil(leaf.item)
+                XCTAssertEqual(leaf.rowStatus, WorktreeObstacle.useUnknown.status)
+                XCTAssertNil(model.requestRemoval())
+            } else {
+                XCTAssertEqual(try XCTUnwrap(model.requestRemoval()).count, 1)
+            }
+            let outcome = WorktreeRemoval.run(kind == "unknown" ? .init(deletions: [row]) : model.worktreePlan, busy: usage, finishedOnly: true)
             if kind == "unknown" {
                 XCTAssertTrue(outcome.removed.isEmpty)
                 XCTAssertFalse(outcome.problems.isEmpty)

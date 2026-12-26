@@ -265,6 +265,7 @@ struct CleanupRow: Identifiable, Equatable {
 enum CleanupLimits {
     static let minimumOffer: Int64 = 1_000_000
     static let rescanAfter: TimeInterval = 600
+    static let lateBrowserQuit: TimeInterval = 60
     static let projectQuiet: TimeInterval = 7 * 86_400
     static let oldConversations: TimeInterval = 180 * 86_400
     static let bigFolderCount = 10
@@ -293,21 +294,32 @@ struct RunningAppInfo: Hashable {
 
 /// Supplies the home, tools, and state used to discover, measure, and revalidate offers.
 enum CleanupDeletionPhase: String {
-    case checking, backingUp, verifying, deleting
+    case checking, closing, backingUp, verifying, deleting
 
     var title: String {
         switch self {
-        case .checking: return tx("Closing processes…", "Cerrando procesos…")
-        case .backingUp: return tx("Saving a backup…", "Guardando copia…")
-        case .verifying: return tx("Checking the backup…", "Comprobando la copia…")
-        case .deleting: return tx("Deleting files…", "Borrando archivos…")
+        case .checking: return tx("Checking", "Revisando")
+        case .closing: return tx("Closing processes", "Cerrando procesos")
+        case .backingUp: return tx("Saving a backup", "Guardando copia")
+        case .verifying: return tx("Checking the backup", "Comprobando la copia")
+        case .deleting: return tx("Deleting files", "Borrando archivos")
         }
+    }
+
+    /// Nothing has been deleted in these phases.
+    var isPreparation: Bool { self == .checking || self == .closing }
+
+    func title(item: Int, of total: Int) -> String {
+        self == .checking ? tx("Checking \(item) of \(total)…", "Revisando \(item) de \(total)…")
+            : tx("\(title) · \(item) of \(total)", "\(title) · \(item) de \(total)")
     }
 }
 
 enum CleanupDeletionUpdate {
     case phase(CleanupDeletionPhase)
     case filesDeleted(Int, total: Int)
+    /// Bytes deleted so far in the current item. A total of 0 means unknown: the item's estimate is used.
+    case bytesDeleted(Int64, total: Int64)
 }
 
 struct CleanupContext {
@@ -415,6 +427,8 @@ struct CleanupRunResult: Equatable {
     var problems: [String] = []
     var freedBytes: Int64? = nil
     var skippedItems: Int? = nil
+    /// What the owner can do about whatever was kept. Without it the result suggests a new scan.
+    var nextStep: String? = nil
     /// A fresh safety check kept some targets, even if others in the row were deleted.
     var deletionWasBlocked = false
     var partialDeletion: CleanupPartialDeletion? = nil
@@ -510,4 +524,50 @@ enum CleanupTiming {
             }
         }
     }
+}
+
+/// What the owner can do about something that was kept.
+enum CleanupNextStep: Equatable {
+    case scanAgain, tryAgain, closeApps, quit(String), otherAccount
+
+    var text: String {
+        switch self {
+        case .scanAgain:
+            return tx("Scan again and select it if you still want to delete it.", "Vuelve a analizar y márcalo si aún quieres borrarlo.")
+        case .tryAgain:
+            return tx("Scan again and retry. If it fails again, delete it in Finder.",
+                      "Vuelve a analizar e inténtalo otra vez. Si falla de nuevo, bórralo en el Finder.")
+        case .closeApps:
+            return tx("Close what is using it and scan again.", "Cierra lo que lo está usando y vuelve a analizar.")
+        case .quit(let name):
+            return tx("Quit \(name) yourself and scan again.", "Cierra \(name) y vuelve a analizar.")
+        case .otherAccount:
+            return tx("Delete it from the account that owns those files.", "Bórralo desde la cuenta dueña de esos archivos.")
+        }
+    }
+
+    static func after(_ reason: String) -> Self {
+        reason.contains(CleanupFS.foreignFilesMessage) ? .otherAccount : .scanAgain
+    }
+}
+
+/// Why something that apps are using is kept.
+enum CleanupUse {
+    static var notChecked: String { tx("Cala couldn’t check which apps are using it.", "Cala no pudo comprobar qué apps lo están usando.") }
+
+    private static func names(_ users: Set<WorktreeProcessUsage.Owner>) -> String {
+        Set(users.map(\.cleanupName)).sorted().joined(separator: ", ")
+    }
+
+    static func inUse(by users: Set<WorktreeProcessUsage.Owner>) -> String {
+        tx("In use by \(names(users)).", "En uso por \(names(users)).")
+    }
+
+    static func notClosed(_ users: Set<WorktreeProcessUsage.Owner>) -> String {
+        tx("Cala couldn’t close \(names(users)).", "Cala no pudo cerrar \(names(users)).")
+    }
+}
+
+extension WorktreeProcessUsage.Owner {
+    var cleanupName: String { isGitFSMonitor ? "Git fsmonitor" : name }
 }

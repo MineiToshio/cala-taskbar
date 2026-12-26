@@ -43,6 +43,12 @@ enum DiskEstimate {
     }
 
     private static func measure(selection: [Root], isCancelled: () -> Bool) -> (bytes: Int64, complete: Bool)? {
+        guard let survey = survey(selection, isCancelled: isCancelled) else { return nil }
+        return (survey.reclaimable, survey.complete)
+    }
+
+    /// Walks the roots together. Nil only when cancelled.
+    static func survey(_ selection: [Root], isCancelled: () -> Bool) -> Survey? {
         var walker = Walker()
         for root in selection {
             let excluded = Set(root.excluding.map(pathKey))
@@ -51,8 +57,57 @@ enum DiskEstimate {
             guard !excluded.contains(where: { $0 == "/" || key == $0 || key.hasPrefix($0 + "/") }) else { continue }
             guard walker.walk(root.path, excluding: excluded, isCancelled: isCancelled) else { return nil }
         }
-        let total = walker.finish(isCancelled: isCancelled)
-        return isCancelled() ? nil : (total, walker.complete)
+        walker.resolveLinks(isCancelled: isCancelled)
+        return isCancelled() ? nil : walker.survey
+    }
+
+    /// What a walk learned. Surveys of folders that do not contain each other can be added without
+    /// walking again: links and clones split between them count once, and only if every copy is there.
+    struct Survey {
+        fileprivate struct Link {
+            var names: Int
+            var found: Int
+            var allocated: Int64
+            /// Set for whole-file clones. Otherwise `freed` is what the last name gives back.
+            var clone: (id: UInt64, copies: UInt32)?
+            var freed: Int64
+        }
+
+        fileprivate var plain: Int64 = 0
+        fileprivate var links: [InodeKey: Link] = [:]
+        fileprivate var clones = CloneFamilies()
+        /// Blocks of every file, each counted once, whoever else shares them.
+        fileprivate(set) var allocated: Int64 = 0
+        fileprivate(set) var complete = true
+
+        init() {}
+
+        var reclaimable: Int64 {
+            var bytes = plain, families = clones
+            for (key, link) in links where link.found >= link.names {
+                if let clone = link.clone {
+                    families.record(device: key.dev, cloneID: clone.id, refCount: clone.copies, allocated: link.allocated)
+                } else { bytes += link.freed }
+            }
+            return bytes + families.reclaimable(isCancelled: { false })
+        }
+
+        /// True when some blocks also belong to files outside, so deleting this does not give all of them back.
+        var isShared: Bool { reclaimable != allocated }
+
+        mutating func add(_ other: Self) {
+            plain += other.plain
+            allocated += other.allocated
+            complete = complete && other.complete
+            clones.add(other.clones)
+            for (key, link) in other.links {
+                guard var known = links[key] else { links[key] = link; continue }
+                known.found += link.found
+                known.names = max(known.names, link.names)
+                links[key] = known
+                allocated -= link.allocated
+            }
+        }
     }
 
     private static func pathKey(_ path: String) -> String {
@@ -61,7 +116,7 @@ enum DiskEstimate {
 
     // MARK: - Implementation
 
-    private struct InodeKey: Hashable {
+    fileprivate struct InodeKey: Hashable {
         let dev: Int32
         let ino: UInt64
     }
@@ -128,6 +183,16 @@ enum DiskEstimate {
             tallies[key] = tally
         }
 
+        mutating func add(_ other: Self) {
+            for (key, tally) in other.tallies {
+                guard var known = tallies[key] else { tallies[key] = tally; continue }
+                known.found += tally.found
+                known.refCount = max(known.refCount, tally.refCount)
+                known.allocated = max(known.allocated, tally.allocated)
+                tallies[key] = known
+            }
+        }
+
         func reclaimable(isCancelled: () -> Bool) -> Int64 {
             var bytes: Int64 = 0
             for tally in tallies.values {
@@ -145,9 +210,11 @@ enum DiskEstimate {
     private struct Walker {
         var seen = Set<InodeKey>()
         var links: [InodeKey: LinkTally] = [:]
-        var clones = CloneFamilies()
-        var total: Int64 = 0
-        var complete = true
+        var survey = Survey()
+        var complete: Bool {
+            get { survey.complete }
+            set { survey.complete = newValue }
+        }
 
         mutating func walk(_ root: String, excluding: Set<String>, isCancelled: () -> Bool) -> Bool {
             guard let cRoot = strdup(root) else { complete = false; return true }
@@ -193,7 +260,8 @@ enum DiskEstimate {
 
         private mutating func countOther(_ st: stat) {
             guard seen.insert(InodeKey(dev: st.st_dev, ino: UInt64(st.st_ino))).inserted else { return }
-            total += Int64(st.st_blocks) * 512
+            survey.plain += Int64(st.st_blocks) * 512
+            survey.allocated += Int64(st.st_blocks) * 512
         }
 
         private mutating func countRegular(_ st: stat, path: String) {
@@ -212,33 +280,35 @@ enum DiskEstimate {
         }
 
         private mutating func countFile(path: String, device: dev_t, allocated: Int64) {
-            guard allocated > 0 else { return }
+            survey.allocated += allocated
+            let (clone, freed) = blocks(of: path, allocated: allocated)
+            if let clone { survey.clones.record(device: device, cloneID: clone.id, refCount: clone.copies, allocated: allocated) }
+            else { survey.plain += freed }
+        }
+
+        private mutating func blocks(of path: String, allocated: Int64) -> (clone: (id: UInt64, copies: UInt32)?, freed: Int64) {
+            guard allocated > 0 else { return (nil, 0) }
             guard let attrs = DiskEstimate.cloneAttrs(path) else {
                 let volume = try? URL(fileURLWithPath: path).resourceValues(forKeys: [.volumeSupportsFileCloningKey])
                 if volume?.volumeSupportsFileCloning != false { complete = false }
-                total += DiskEstimate.fallbackAllocation(allocated, supportsCloning: volume?.volumeSupportsFileCloning)
-                return
+                return (nil, DiskEstimate.fallbackAllocation(allocated, supportsCloning: volume?.volumeSupportsFileCloning))
             }
-            if attrs.extFlags & UInt64(EF_MAY_SHARE_BLOCKS) == 0 {
-                total += allocated
-                return
-            }
+            if attrs.extFlags & UInt64(EF_MAY_SHARE_BLOCKS) == 0 { return (nil, allocated) }
             if attrs.extFlags & UInt64(EF_SHARES_ALL_BLOCKS) != 0, attrs.cloneID != 0, attrs.refCount > 1 {
-                clones.record(device: device, cloneID: attrs.cloneID, refCount: attrs.refCount, allocated: allocated)
-                return
+                return ((attrs.cloneID, attrs.refCount), 0)
             }
-            total += max(0, attrs.privateSize)
+            return (nil, max(0, attrs.privateSize))
         }
 
-        mutating func finish(isCancelled: () -> Bool) -> Int64 {
-            guard !isCancelled() else { return 0 }
-            for (key, tally) in links where tally.paths.count >= tally.nlink {
-                guard !isCancelled() else { return 0 }
-                countFile(path: tally.path, device: key.dev, allocated: tally.allocated)
+        mutating func resolveLinks(isCancelled: () -> Bool) {
+            for (key, tally) in links {
+                guard !isCancelled() else { return }
+                let (clone, freed) = blocks(of: tally.path, allocated: tally.allocated)
+                survey.allocated += tally.allocated
+                survey.links[key] = .init(names: tally.nlink, found: tally.paths.count, allocated: tally.allocated,
+                                          clone: clone, freed: freed)
             }
-            total += clones.reclaimable(isCancelled: isCancelled)
-            if isCancelled() { return 0 }
-            return total
+            links.removeAll()
         }
     }
 
