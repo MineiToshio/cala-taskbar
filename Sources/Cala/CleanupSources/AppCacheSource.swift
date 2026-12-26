@@ -142,28 +142,41 @@ struct AppCacheSource: CleanupSource {
               let browser = CleanupBrowserCache.all.first(where: { row.id.hasPrefix($0.rowID + ":") }) else {
             return .init(rowID: row.id, done: false)
         }
+        guard !row.needsCacheInventory else { return CacheSourceSupport.changedInventory(row) }
         let profile = String(row.id.dropFirst(browser.rowID.count + category.rawValue.count + 2))
+        // Quitting can leave the approved folders empty, or remove them with their profile.
+        if row.measureRoots.allSatisfy(CacheSourceSupport.isMissingOrEmpty) {
+            return .init(rowID: row.id, done: true, freedBytes: 0)
+        }
         guard browser.profiles(home: ctx.home).contains(profile),
               let fresh = discover(browser, profile: profile, current, categories: [category]).first else {
-            return .init(rowID: row.id, done: false)
+            return .init(rowID: row.id, done: false,
+                         problems: [tx("\(row.title): the cache could not be checked, so it was kept. Scan again.",
+                                       "\(row.title): no se pudo comprobar la caché y se conservó. Vuelve a analizar.")],
+                         deletionWasBlocked: true)
         }
-        guard !row.needsCacheInventory, CacheSourceSupport.matchesOfferedInventory(fresh, row) else {
-            return CacheSourceSupport.changedInventory(row)
+        if let reason = fresh.blockedReason {
+            return .init(rowID: row.id, done: false, problems: [row.title + ": " + reason], deletionWasBlocked: true)
         }
+        // Closing the browser, or using it after the scan, rewrites its preferences. They only prove that the
+        // profile is this one and stay outside the folders to delete, so its folder is what must not change.
+        func currentMarkers() -> [String: CleanupFS.Identity]? {
+            guard let markers = browser.markers(profile, current), markers.allSatisfy({ path, identity in
+                identity == fresh.identities[path] && (row.identities[path] == identity || identity.type == S_IFREG)
+            }) else { return nil }
+            return markers
+        }
+        guard currentMarkers() != nil else { return CacheSourceSupport.changedInventory(row) }
         var approved = row
         if ctx.browserClosedByCala {
-            // A graceful quit can rewrite Preferences. Only refresh profile markers,
-            // outside the approved deletion roots.
-            guard let markers = browser.markers(profile, current),
-                  markers.allSatisfy({ path, identity in
-                      identity == fresh.identities[path] && (row.identities[path] == identity || identity.type == S_IFREG)
-                  }) else { return CacheSourceSupport.changedInventory(row) }
-            approved.identities.merge(markers) { _, new in new }
+            // The approval covers this cache, and quitting rewrites part of it. Pin what the browser left in the
+            // same folders. `fresh` verified the format of every file again.
+            let roots = row.measureRoots.filter { row.identities[$0] != nil && row.identities[$0] == fresh.identities[$0] }
+            let prefixes = roots.map { $0 + "/" }
+            approved.identities.merge(fresh.identities.filter { path, _ in prefixes.contains(where: path.hasPrefix) }) { _, new in new }
         }
-        return CacheSourceSupport.perform(approved, fresh: [fresh], ctx: current, stopBeforeRemoval: browserProblem) { _ in
-            guard let markers = browser.markers(profile, current) else { return false }
-            return markers.allSatisfy { approved.identities[$0.key] == $0.value }
-        }
+        return CacheSourceSupport.perform(approved, fresh: [fresh], ctx: current,
+                                          stopBeforeRemoval: browserProblem) { _ in currentMarkers() != nil }
     }
 }
 

@@ -119,6 +119,12 @@ enum CleanupFS {
             modifiedNanos = type == S_IFDIR ? 0 : info.st_mtimespec.tv_nsec
         }
 
+        func matchesIgnoringChangeTime(_ info: stat) -> Bool {
+            var info = info
+            info.st_ctimespec = .init(tv_sec: changedSeconds, tv_nsec: changedNanos)
+            return matches(info)
+        }
+
         static func read(_ path: String) -> Self? {
             var info = stat()
             return lstat(path, &info) == 0 ? Self(info) : nil
@@ -293,28 +299,164 @@ enum CleanupFS {
         } ?? false
     }
 
+    /// What a deletion really recovered. A file with several names frees its blocks only when the last one goes,
+    /// so `sharedElsewhere` holds what the deleted names occupied and other names still keep on disk.
+    final class RemovalLedger: @unchecked Sendable {
+        struct Totals: Equatable {
+            var files = 0
+            var recovered: Int64 = 0
+            var sharedElsewhere: Int64 = 0
+        }
+
+        private struct Inode: Hashable {
+            let device: dev_t
+            let number: ino_t
+        }
+
+        private let lock = NSLock()
+        private var sums = Totals()
+        private var survivors: [Inode: Int64] = [:]
+        private let onChange: ((Totals) -> Void)?
+        private var reported: TimeInterval = 0
+
+        /// `onChange` arrives on deletion workers, a few times per second, and never decreases `recovered` or `files`.
+        init(onChange: ((Totals) -> Void)? = nil) { self.onChange = onChange }
+
+        var totals: Totals { lock.withLock { sums } }
+
+        fileprivate func note(_ info: stat) {
+            lock.lock()
+            defer { lock.unlock() }
+            let directory = info.st_mode & S_IFMT == S_IFDIR
+            if !directory { sums.files += 1 }
+            let key = Inode(device: info.st_dev, number: info.st_ino)
+            let allocated = Int64(info.st_blocks) * 512
+            sums.recovered += CleanupFS.recovered(info)
+            if !directory, info.st_nlink > 1 {
+                if survivors.updateValue(allocated, forKey: key) == nil { sums.sharedElsewhere += allocated }
+            } else if let shared = survivors.removeValue(forKey: key) {
+                sums.sharedElsewhere -= shared
+            }
+            guard let onChange else { return }
+            let now = ProcessInfo.processInfo.systemUptime
+            guard now - reported >= 0.1 else { return }
+            reported = now
+            onChange(sums)
+        }
+    }
+
+    /// Bind one ledger around a whole run (`CleanupFS.ledger.withValue(…) { … }`): links of one file can belong to
+    /// different rows. Every deletion made through this file records in it.
+    static let ledger = TaskLocal<RemovalLedger?>(wrappedValue: nil)
+
+    /// Blocks that unlinking this name gives back. `info` must be the state right before the unlink.
+    static func recovered(_ info: stat) -> Int64 {
+        info.st_nlink == 1 || info.st_mode & S_IFMT == S_IFDIR ? Int64(info.st_blocks) * 512 : 0
+    }
+
+    /// The last name of a file must see a link count of one, even when several workers remove its names at once.
+    private static let linkLocks = (0..<256).map { _ in NSLock() }
+
+    private static func withLinkLock<T>(_ inode: ino_t, _ body: () -> T) -> T {
+        linkLocks[Int(inode % 256)].withLock(body)
+    }
+
+    /// Counts deleted files and recovered bytes against the approved totals, at the same pace as worktrees.
+    /// Neither total is ever exceeded, and bytes are left out when their total is unknown.
+    final class FileProgress {
+        private let total: Int
+        private let report: ((CleanupDeletionUpdate) -> Void)?
+        private let totalBytes: Int64
+        private var deleted = 0
+        private var sent = -1
+        private var bytes: Int64 = 0
+        private var sentBytes: Int64 = -1
+
+        init(total: Int, bytes totalBytes: Int64?, report: ((CleanupDeletionUpdate) -> Void)?) {
+            self.total = total
+            self.totalBytes = totalBytes ?? 0
+            self.report = report
+        }
+
+        func start() {
+            report?(.phase(.deleting))
+            send()
+        }
+
+        func removed() {
+            guard deleted < total else { return }
+            deleted += 1
+            if total < 256 || deleted.isMultiple(of: 128) || deleted == total { send() }
+        }
+
+        /// Reaches the owner with the next file count.
+        func recovered(_ count: Int64) { bytes = min(totalBytes, bytes + max(0, count)) }
+
+        /// The last count, when some files were kept.
+        func finish() { send() }
+
+        private func send() {
+            if total > 0, sent != deleted {
+                sent = deleted
+                report?(.filesDeleted(deleted, total: total))
+            }
+            if totalBytes > 0, sentBytes != bytes {
+                sentBytes = bytes
+                report?(.bytesDeleted(bytes, total: totalBytes))
+            }
+        }
+    }
+
+    /// A process that is closing can make one reading fail. Read once more before giving up, never more than once
+    /// per operation. An answer of "in use" is final.
+    final class UsageRetry {
+        private var available = true
+
+        func callAsFunction<T>(_ read: () -> T?) -> T? {
+            if let value = read() { return value }
+            guard available else { return nil }
+            available = false
+            Thread.sleep(forTimeInterval: 0.4)
+            return read()
+        }
+    }
+
+    /// Entries left behind by a deletion that goes on past what changed since the scan.
+    struct Leftovers {
+        /// Not in the approved scan.
+        var added: [String] = []
+        /// Approved, but different now.
+        var changed: [String] = []
+        var failures: [String] = []
+
+        var isEmpty: Bool { added.isEmpty && changed.isEmpty && failures.isEmpty }
+    }
+
     /// Empties validated roots, preserving each root and entries that are kept or in use.
     static func emptyContents(roots: [String], keep: [String], context: CleanupContext) -> [String] {
         emptyContentsMeasured(roots: roots, keep: keep, context: context).problems
     }
 
+    typealias EmptyResult = (problems: [String], bytes: Int64, unlinked: Set<String>, completed: Set<String>,
+                             leftovers: [String: Leftovers])
+
+    /// With `keepingChanges`, an entry that is new or changed since the scan is kept and the rest are still deleted.
+    /// `stopBeforeRemoval` is then asked again, once per second, while a root is being emptied.
     static func emptyContentsMeasured(roots: [String], keep: [String], context: CleanupContext,
-                                      verifyVersions: Bool = false, stopBeforeRemoval: () -> String? = { nil },
-                                      verifyRoot: (String) -> Bool = { _ in true })
-        -> (problems: [String], bytes: Int64, unlinked: Set<String>, completed: Set<String>) {
-        var bytes: Int64 = 0
-        var unlinked = Set<String>(), completed = Set<String>()
+                                      verifyVersions: Bool = false, keepingChanges: Bool = false,
+                                      stopBeforeRemoval: @escaping () -> String? = { nil },
+                                      verifyRoot: (String) -> Bool = { _ in true }) -> EmptyResult {
+        var result: EmptyResult = ([], 0, [], [], [:])
         let problems = empty(roots: roots, keep: keep, context: context, verifyVersions: verifyVersions,
-                             stopBeforeRemoval: stopBeforeRemoval, verifyRoot: verifyRoot,
-                             didUnlink: { unlinked.insert($0) }, didEmpty: { completed.insert($0) }) { bytes += $0 }
-        return (problems, bytes, unlinked, completed)
+                             keepingChanges: keepingChanges, stopBeforeRemoval: stopBeforeRemoval,
+                             verifyRoot: verifyRoot, result: &result)
+        result.problems = problems
+        return result
     }
 
     private static func empty(roots: [String], keep: [String], context: CleanupContext,
-                              verifyVersions: Bool, stopBeforeRemoval: () -> String?,
-                              verifyRoot: (String) -> Bool,
-                              didUnlink: (String) -> Void, didEmpty: (String) -> Void,
-                              record: @escaping (Int64) -> Void) -> [String] {
+                              verifyVersions: Bool, keepingChanges: Bool, stopBeforeRemoval: @escaping () -> String?,
+                              verifyRoot: (String) -> Bool, result: inout EmptyResult) -> [String] {
         guard !roots.isEmpty else { return [] }
         guard !context.isCancelled() else { return [cancelled] }
         if roots.count > 1 {
@@ -338,6 +480,10 @@ enum CleanupFS {
                 return usage
             }
         }
+        let retry = UsageRetry()
+        let links = LinkChanges()
+        let approvedTotal = approvedTotals(roots: roots, excluding: keep.filter { $0.hasPrefix("/") }, context)
+        let progress = FileProgress(total: approvedTotal.files, bytes: approvedTotal.bytes, report: context.deletionProgress)
         for root in roots {
             if context.isCancelled() { return problems + [cancelled] }
             guard let path = allowedPath(root, home: context.home), context.sameVolumeAsHome(path) else {
@@ -365,7 +511,7 @@ enum CleanupFS {
             }
             // The ownership walk has closed its descriptors. Opening the root before
             // checking use could make Cala's own descriptor look like an active writer.
-            guard let busy = usageContext.busyPaths(for: path) else {
+            guard let busy = retry({ usageContext.busyPaths(for: path) }) else {
                 problems.append(problem(path, busyUnavailable))
                 continue
             }
@@ -400,39 +546,116 @@ enum CleanupFS {
             guard stillAtPath(fd, path), !context.isCancelled() else {
                 return problems + [problem(path, incompleteInventoryMessage)]
             }
-            context.deletionProgress?(.phase(.deleting))
+            progress.start()
             let kept = keep.compactMap { absolutePath($0.hasPrefix("/") ? $0 : path + "/" + $0) }.map(pathKey)
             if kept.contains(where: { contains($0, rootKey) }) { continue }
             if let approved = context.approvedEntries {
                 let prefix = path + "/"
                 let exclusions = Set(kept.filter { contains(rootKey, $0) })
                 let parents = CleanupRules.PathIndex(Array(exclusions))
-                var unlinked = false
-                let issue = unlinkContents(fd, device: device, isCancelled: context.isCancelled,
+                var unlinked = false, bytes: Int64 = 0
+                let leftovers = keepingChanges ? LeftoverList() : nil
+                let interruption = Interruption(keepingChanges ? stopBeforeRemoval : { nil })
+                let issue = unlinkContents(fd, device: device, isCancelled: { context.isCancelled() || interruption.reached() },
                     skip: { !exclusions.isEmpty && exclusions.contains(pathKey(prefix + $0)) },
                     retain: { !exclusions.isEmpty && parents.overlaps([prefix + $0]) },
                     lookup: { relative in
-                    guard let pin = approved[prefix + relative], pin.device == device else { return nil }
-                    return (pin.inode, pin.type)
-                }, validate: { relative, info in
-                    !verifyVersions || approved[prefix + relative]?.matches(info) == true
-                }, removed: { _, st in
-                    unlinked = true
-                    if st.st_nlink == 1 || st.st_mode & S_IFMT == S_IFDIR { record(Int64(st.st_blocks) * 512) }
-                })
-                if unlinked { didUnlink(root) }
+                        guard let pin = approved[prefix + relative], pin.device == device else { return nil }
+                        return (pin.inode, pin.type)
+                    }, validate: { relative, info in
+                        !verifyVersions || approved[prefix + relative].map { links.matches($0, info) } == true
+                    }, leftovers: leftovers, removed: { _, st in
+                        unlinked = true
+                        links.removed(st)
+                        bytes += recovered(st)
+                        progress.recovered(recovered(st))
+                        if st.st_mode & S_IFMT != S_IFDIR { progress.removed() }
+                    })
+                progress.finish()
+                result.bytes += bytes
+                if unlinked { result.unlinked.insert(root) }
+                if let left = leftovers?.value, !left.isEmpty {
+                    result.leftovers[root] = left
+                    problems += left.failures.prefix(1).map { problem(path, $0) }
+                }
+                if let reason = interruption.reason { return problems + [reason] }
                 if let issue { problems.append(problem(path, issue)) }
-                else { didEmpty(root) }
+                else if leftovers?.value.changed.isEmpty != false, leftovers?.value.failures.isEmpty != false {
+                    result.completed.insert(root)
+                }
                 continue
             }
+            var bytes: Int64 = 0
             let walk = Removal(
                 approved: context.approvedEntries, device: device, home: context.home,
                 keep: kept.filter { contains(rootKey, $0) },
-                busy: scopedBusy, isCancelled: context.isCancelled, record: record
+                busy: scopedBusy, isCancelled: context.isCancelled, record: { bytes += $0 }
             )
             if let issue = walk.empty(fd, path: path) { problems.append(issue) }
+            result.bytes += bytes
         }
         return problems
+    }
+
+    /// A file with several approved names counts its blocks once.
+    private static func approvedTotals(roots: [String], excluding kept: [String],
+                                       _ context: CleanupContext) -> (files: Int, bytes: Int64) {
+        guard context.deletionProgress != nil, let approved = context.approvedEntries else { return (0, 0) }
+        let kept = CleanupRules.PathIndex(kept), inside = CleanupRules.PathIndex(roots), prefix = roots[0] + "/"
+        var files = 0, bytes: Int64 = 0, inodes = Set<ino_t>()
+        for (path, entry) in approved {
+            guard entry.type != S_IFDIR, roots.count == 1 ? path.hasPrefix(prefix) : inside.overlaps([path]),
+                  !kept.overlaps([path]) else { continue }
+            files += 1
+            if inodes.insert(entry.inode).inserted { bytes += entry.allocatedBytes }
+        }
+        return (files, bytes)
+    }
+
+    /// Removing one name of a file updates the change time of its other names. That is this deletion's doing, so
+    /// those names are compared by everything else: size, blocks and modification and creation times.
+    private final class LinkChanges {
+        private var touched = Set<ino_t>()
+        private let lock = NSLock()
+
+        func removed(_ info: stat) {
+            guard info.st_nlink > 1, info.st_mode & S_IFMT == S_IFREG else { return }
+            lock.withLock { _ = touched.insert(info.st_ino) }
+        }
+
+        func matches(_ approved: Identity, _ info: stat) -> Bool {
+            if approved.matches(info) { return true }
+            return lock.withLock { touched.contains(info.st_ino) } && approved.matchesIgnoringChangeTime(info)
+        }
+    }
+
+    private final class Interruption: @unchecked Sendable {
+        private let lock = NSLock()
+        private let ask: () -> String?
+        private var next = ProcessInfo.processInfo.systemUptime + 1
+        private(set) var reason: String?
+
+        init(_ ask: @escaping () -> String?) { self.ask = ask }
+
+        func reached() -> Bool {
+            lock.withLock {
+                let now = ProcessInfo.processInfo.systemUptime
+                if reason == nil, now >= next {
+                    reason = ask()
+                    next = ProcessInfo.processInfo.systemUptime + 1
+                }
+                return reason != nil
+            }
+        }
+    }
+
+    final class LeftoverList: @unchecked Sendable {
+        private let lock = NSLock()
+        private var list = Leftovers()
+        var value: Leftovers { lock.withLock { list } }
+        fileprivate func added(_ path: String) { lock.withLock { list.added.append(path) } }
+        fileprivate func changed(_ path: String) { lock.withLock { list.changed.append(path) } }
+        fileprivate func failed(_ reason: String) { lock.withLock { list.failures.append(reason) } }
     }
 
     /// Removes explicitly named entries. If process inspection fails, nothing is removed.
@@ -492,7 +715,8 @@ enum CleanupFS {
     static func deletePinnedFolder(_ dir: WorktreeRegenerableDir, approved: Identity, ctx: CleanupContext,
                                    beforeDelete: ((String) -> Void)? = nil, validate: (() -> Bool)? = nil,
                                    recordDeletedBytes: ((Int64) -> Void)? = nil,
-                                   didUnlink: (() -> Void)? = nil) -> String? {
+                                   retry: UsageRetry = .init(), willDelete: (() -> Void)? = nil,
+                                   didUnlink: ((_ isDirectory: Bool) -> Void)? = nil) -> String? {
         guard allowedPath(dir.path, home: ctx.home) == dir.path,
               let identity = dir.identity, let inventory = dir.pinnedInventory,
               Identity.read(dir.path) == approved, approved.device == homeDevice(ctx.home) else {
@@ -501,63 +725,92 @@ enum CleanupFS {
         beforeDelete?(dir.path)
         let ownership = checkOwnership(in: dir.path, lookup: ctx.entryOwner, isCancelled: ctx.isCancelled)
         guard ownership == .complete else { return ownership.problem ?? incompleteInventoryMessage }
-        guard let users = ctx.busyPaths(for: dir.path), !CacheSourceSupport.overlaps(dir.path, any: users),
-              WorktreeDirectoryID.read(dir.path) == identity, validate?() != false else {
-            return tx("The folder changed or is in use.", "La carpeta cambió o está en uso.")
+        guard let users = retry({ ctx.busyPaths(for: dir.path) }) else { return busyUnavailable }
+        guard !CacheSourceSupport.overlaps(dir.path, any: users) else {
+            return tx("The folder is in use. Close the app that uses it and try again.",
+                      "La carpeta está en uso. Cierra la app que la usa y vuelve a intentarlo.")
         }
+        guard WorktreeDirectoryID.read(dir.path) == identity, validate?() != false else { return changedSinceScan }
         return WorktreeCleanupCore.deletePinnedTree(dir.path, identity: identity, inventory: inventory,
-            isCancelled: ctx.isCancelled, didUnlink: didUnlink.map { notify in { _, _ in notify() } },
-            willDelete: ctx.deletionProgress.map { progress in { progress(.phase(.deleting)) } },
+            isCancelled: ctx.isCancelled, didUnlink: didUnlink.map { notify in { _, isDirectory in notify(isDirectory) } },
+            willDelete: willDelete ?? ctx.deletionProgress.map { progress in { progress(.phase(.deleting)) } },
             recordDeletedBytes: recordDeletedBytes)
     }
 
     /// Open each directory relative to its pinned parent. Only the final stat and
     /// unlink touch ordinary leaves. Never traverse a symlink or cross a device.
+    /// With `leftovers`, whatever is new or changed is listed there and kept, with the folders that hold it, and
+    /// the rest goes on. Without it, the first difference stops everything.
     static func unlinkContents(_ root: Int32, device: dev_t, isCancelled: () -> Bool,
                                skip: (String) -> Bool = { _ in false },
                                retain: (String) -> Bool = { _ in false },
                                lookup: (String) -> (inode: ino_t, type: mode_t)?,
                                validate: (String, stat) -> Bool = { _, _ in true },
+                               leftovers: LeftoverList? = nil,
                                removed: (String, stat) -> Void) -> String? {
         let changed = tx("An item changed. Remaining files were kept.", "Un elemento cambió. Se conservaron los archivos restantes.")
         let user = geteuid()
         let lock = NSLock()
+        let ledger = Self.ledger.get()
         typealias Child = (name: String, relative: String, inode: ino_t, type: mode_t)
-        func visit(_ fd: Int32, _ prefix: String, parallel: Bool) -> String? {
+        /// `kept` means the folder still holds something, so it cannot be removed.
+        enum Outcome { case removed, kept, stop(String) }
+        func different(_ relative: String) -> Outcome {
+            guard let leftovers else { return .stop(changed) }
+            leftovers.changed(relative)
+            return .kept
+        }
+        func visit(_ fd: Int32, _ prefix: String, parallel: Bool) -> Outcome {
             let listing = dup(fd)
-            guard listing >= 0 else { return changed }
-            guard let dir = fdopendir(listing) else { close(listing); return changed }
+            guard listing >= 0 else { return .stop(changed) }
+            guard let dir = fdopendir(listing) else { close(listing); return .stop(changed) }
             defer { closedir(dir) }
             var children: [Child] = []
             var marker: Child?
+            var holds = false
             while true {
                 errno = 0
                 guard let item = readdir(dir) else {
-                    if errno != 0 { return changed }
+                    if errno != 0 { return .stop(changed) }
                     break
                 }
                 guard let name = withUnsafeBytes(of: item.pointee.d_name, {
                     String(validatingUTF8: $0.baseAddress!.assumingMemoryBound(to: CChar.self))
-                }) else { return changed }
+                }) else { return .stop(changed) }
                 if name == "." || name == ".." { continue }
                 let relative = prefix + name
-                if skip(relative) { continue }
-                guard let pin = lookup(relative), pin.inode == item.pointee.d_ino else { return changed }
+                if skip(relative) { holds = true; continue }
+                guard let pin = lookup(relative), pin.inode == item.pointee.d_ino else {
+                    guard let leftovers else { return .stop(changed) }
+                    let isNew = lookup(relative) == nil
+                    if isNew { leftovers.added(relative) } else { leftovers.changed(relative) }
+                    // Someone started a repository here since the scan: everything around it is their work now.
+                    if pathKey(name) == ".git" || isRecoveryName(name) { return .kept }
+                    holds = true
+                    continue
+                }
                 let child = (name, relative, pin.inode, pin.type)
                 if name == ".git" { marker = child } else { children.append(child) }
             }
-            func remove(_ child: Child, parallel: Bool) -> String? {
+            func remove(_ child: Child, parallel: Bool) -> Outcome {
                 let (name, relative, inode, type) = child
-                guard !isCancelled() else { return cancelled }
+                guard !isCancelled() else { return .stop(cancelled) }
                 var info = stat()
                 if type == S_IFDIR {
                     let child = openat(fd, name, directoryFlags)
-                    guard child >= 0 else { return changed }
+                    guard child >= 0 else {
+                        // Already gone is what was asked for. Anything else is a difference.
+                        if leftovers != nil, errno == ENOENT { return .removed }
+                        return different(relative)
+                    }
                     defer { close(child) }
                     guard fstat(child, &info) == 0, info.st_dev == device, info.st_ino == inode,
-                          info.st_uid == user else { return changed }
-                    if let issue = visit(child, relative + "/", parallel: parallel) { return issue }
-                    if retain(relative) { return nil }
+                          info.st_uid == user else { return different(relative) }
+                    switch visit(child, relative + "/", parallel: parallel) {
+                    case .stop(let issue): return .stop(issue)
+                    case .kept: if leftovers != nil || retain(relative) { return .kept }
+                    case .removed: if retain(relative) { return .kept }
+                    }
                 }
                 if name == ".git" {
                     // Leave the checkout registered if new files arrived during deletion.
@@ -565,27 +818,41 @@ enum CleanupFS {
                     while true {
                         errno = 0
                         guard let entry = readdir(dir) else {
-                            if errno != 0 { return changed }
+                            if errno != 0 { return .stop(changed) }
                             break
                         }
                         let leaf = withUnsafeBytes(of: entry.pointee.d_name) {
                             String(cString: $0.baseAddress!.assumingMemoryBound(to: CChar.self))
                         }
-                        guard leaf == "." || leaf == ".." || leaf == ".git" else { return changed }
+                        guard leaf == "." || leaf == ".." || leaf == ".git" else { return .stop(changed) }
                     }
                 }
-                guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0, info.st_dev == device,
-                      info.st_ino == inode, info.st_mode & S_IFMT == type, info.st_uid == user,
-                      validate(relative, info) else { return changed }
-                guard unlinkat(fd, name, type == S_IFDIR ? AT_REMOVEDIR : 0) == 0 else {
-                    return problem(relative, String(cString: strerror(errno)))
+                return withLinkLock(inode) {
+                    guard fstatat(fd, name, &info, AT_SYMLINK_NOFOLLOW) == 0 else {
+                        if leftovers != nil, errno == ENOENT { return .removed }
+                        return different(relative)
+                    }
+                    guard info.st_dev == device, info.st_ino == inode, info.st_mode & S_IFMT == type,
+                          info.st_uid == user, validate(relative, info) else { return different(relative) }
+                    guard unlinkat(fd, name, type == S_IFDIR ? AT_REMOVEDIR : 0) == 0 else {
+                        let code = errno
+                        // A file created after this folder was listed.
+                        if leftovers != nil, code == ENOTEMPTY { leftovers?.added(relative); return .kept }
+                        let issue = problem(relative, String(cString: strerror(code)))
+                        guard let leftovers else { return .stop(issue) }
+                        leftovers.failed(issue)
+                        return .kept
+                    }
+                    lock.withLock {
+                        ledger?.note(info)
+                        removed(relative, info)
+                    }
+                    return .removed
                 }
-                lock.withLock { removed(relative, info) }
-                return nil
             }
-            // Disjoint package directories can drain concurrently. Fan out only
+            // Disjoint package directories can drain concurrently, next to any loose files. Fan out only
             // once per branch, and finish all workers before removing .git.
-            if !parallel, children.count >= 8, children.allSatisfy({ $0.type == S_IFDIR }) {
+            if !parallel, children.lazy.filter({ $0.type == S_IFDIR }).prefix(8).count == 8 {
                 var next = 0, failure: String?
                 DispatchQueue.concurrentPerform(iterations: 4) { _ in
                     while let child = lock.withLock({ () -> Child? in
@@ -593,21 +860,34 @@ enum CleanupFS {
                         defer { next += 1 }
                         return children[next]
                     }) {
-                        if let issue = remove(child, parallel: true) {
-                            lock.withLock { failure = failure ?? issue }
-                            break
+                        switch remove(child, parallel: true) {
+                        case .removed: break
+                        case .kept: lock.withLock { holds = true }
+                        case .stop(let issue): lock.withLock { failure = failure ?? issue }
                         }
                     }
                 }
-                if let failure { return failure }
+                if let failure { return .stop(failure) }
             } else {
                 for child in children {
-                    if let issue = remove(child, parallel: parallel) { return issue }
+                    switch remove(child, parallel: parallel) {
+                    case .removed: break
+                    case .kept: holds = true
+                    case .stop(let issue): return .stop(issue)
+                    }
                 }
             }
-            return marker.flatMap { remove($0, parallel: parallel) }
+            if let marker {
+                switch remove(marker, parallel: parallel) {
+                case .removed: break
+                case .kept: holds = true
+                case .stop(let issue): return .stop(issue)
+                }
+            }
+            return holds ? .kept : .removed
         }
-        return visit(root, "", parallel: false)
+        if case .stop(let issue) = visit(root, "", parallel: false) { return issue }
+        return nil
     }
 
     /// A directory descriptor remains valid even after a rename out of the approved tree.
@@ -753,6 +1033,10 @@ enum CleanupFS {
 
     private static let directoryFlags = O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC
     private static var busyUnavailable: String { tx("Could not check which files are in use.", "No se pudo comprobar qué archivos están en uso.") }
+    static var changedSinceScan: String {
+        tx("It changed after the scan, so it was kept. Scan again to delete it.",
+           "Cambió después del análisis y se conservó. Vuelve a analizar para borrarlo.")
+    }
     private static var itemInUse: String { tx("The item is in use.", "El elemento está en uso.") }
     private static var protectedTree: String { tx("The folder contains Git work or its contents could not be checked.", "La carpeta contiene trabajo de Git o no se pudo comprobar su contenido.") }
     private static var homeUnavailable: String { tx("Could not verify the home folder.", "No se pudo verificar la carpeta de inicio.") }
@@ -956,14 +1240,19 @@ enum CleanupFS {
             if (info.st_mode & S_IFMT) != S_IFDIR {
                 if keepDescendant { return nil }
                 guard outsideCheckout(parent, home: home) else { return problem(path, protectedTree) }
-                let bytes = info.st_nlink == 1 ? Int64(info.st_blocks) * 512 : 0
                 guard !isCancelled(), CleanupFS.stillAtPath(parent, (path as NSString).deletingLastPathComponent),
                       entry(at: parent, name: name).map(Identity.init) == Identity(info) else {
                     return problem(path, tx("The item changed.", "El elemento cambió."))
                 }
-                guard unlinkat(parent, name, 0) == 0 else { return problem(path, String(cString: strerror(errno))) }
-                record?(bytes)
-                return nil
+                return CleanupFS.withLinkLock(info.st_ino) {
+                    guard let last = entry(at: parent, name: name), sameEntry(info, last) else {
+                        return problem(path, tx("The item changed.", "El elemento cambió."))
+                    }
+                    guard unlinkat(parent, name, 0) == 0 else { return problem(path, String(cString: strerror(errno))) }
+                    CleanupFS.ledger.get()?.note(last)
+                    record?(CleanupFS.recovered(last))
+                    return nil
+                }
             }
 
             let fd = openat(parent, name, directoryFlags)
@@ -981,6 +1270,7 @@ enum CleanupFS {
                 return problem(path, tx("The folder changed.", "La carpeta cambió."))
             }
             guard unlinkat(parent, name, AT_REMOVEDIR) == 0 else { return problem(path, String(cString: strerror(errno))) }
+            CleanupFS.ledger.get()?.note(current)
             record?(Int64(current.st_blocks) * 512)
             return nil
         }

@@ -173,8 +173,9 @@ final class FastDeletionTests: XCTestCase {
         }
         let problems = CleanupFS.emptyContents(roots: roots, keep: [], context: ctx)
         XCTAssertEqual(captures, 3)
-        XCTAssertEqual(problems.count, 2)
-        XCTAssertEqual(roots.map { wtExists($0 + "/file") }, [true, true, false])
+        // The failed reading is repeated once, for the first folder. The third reading is good and shared.
+        XCTAssertEqual(problems.count, 1)
+        XCTAssertEqual(roots.map { wtExists($0 + "/file") }, [true, false, false])
     }
 
     func testProcessCaughtStartingIsReadAgain() throws {

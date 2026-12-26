@@ -168,9 +168,6 @@ final class AppCacheSourceTests: XCTestCase {
         let source = AppCacheSource()
         let row = try XCTUnwrap(source.discover(fixture.context()).first)
         XCTAssertFalse(source.perform(row, fixture.context(busyPaths: { nil })).done)
-        let added = try fixture.file(base + "/0123456789abcdef_1", data: chromiumPage())
-        XCTAssertFalse(source.perform(row, fixture.context()).done)
-        try FileManager.default.removeItem(atPath: added)
         try FileManager.default.removeItem(atPath: marker)
         XCTAssertFalse(source.perform(row, fixture.context()).done)
         XCTAssertTrue(FileManager.default.fileExists(atPath: file))
@@ -192,9 +189,9 @@ final class AppCacheSourceTests: XCTestCase {
 
         let added = try fixture.file(base + "/0123456789abcdef_1", data: chromiumPage())
         let result = try XCTUnwrap(engine.perform([row], ctx).first)
-        XCTAssertFalse(result.done)
-        XCTAssertTrue(result.deletionWasBlocked)
-        XCTAssertTrue(FileManager.default.fileExists(atPath: existing))
+        XCTAssertTrue(result.done, result.problems.joined())
+        XCTAssertEqual(result.warnings.count, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: existing))
         XCTAssertTrue(FileManager.default.fileExists(atPath: added))
     }
 
@@ -399,6 +396,122 @@ final class AppCacheSourceTests: XCTestCase {
         for path in [wasm, nextProfile] { XCTAssertTrue(FileManager.default.fileExists(atPath: path)) }
         XCTAssertEqual(browser.requests, 1)
         XCTAssertTrue(browser.reopened.isEmpty)
+    }
+
+    func testQuitThatRewritesTheIndexStillEmptiesTheCache() throws {
+        let fixture = try CacheSourceFixture()
+        let browser = BrowserStub()
+        let root = "Library/Caches/" + chromeProfile + "/Cache/Cache_Data/"
+        _ = try markChromeProfile(fixture)
+        for i in 0..<300 {
+            try fixture.file(root + String(format: "%016x_0", i), data: chromiumPage())
+        }
+        try fixture.file(root + "index", data: chromiumIndex())
+        browser.onQuit = {
+            _ = try? fixture.file(root + "index", data: self.chromiumIndex())
+            _ = try? fixture.file(root + "ffffffffffffffff_0", data: self.chromiumPage())
+        }
+        let ctx = browserContext(fixture, browser)
+        let engine = CleanupEngine(sources: [AppCacheSource()])
+        var offers: [CleanupRow] = []
+        engine.discoverAll(ctx) { offers = $0 }
+        let session = CleanupBrowserSession(approved: ["com.google.chrome"], controller: browser, timeout: 0)
+        let result = try XCTUnwrap(engine.performMeasured(offers, ctx, browsers: session).first?.result)
+        XCTAssertTrue(result.done, result.problems.joined())
+        XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: fixture.home + "/" + root), [])
+        XCTAssertGreaterThanOrEqual(result.freedBytes ?? 0, 300 * 8192)
+    }
+
+    func testBrowserQuitByTheOwnerAfterTheScanLosesOnlyUnchangedEntries() throws {
+        let fixture = try CacheSourceFixture()
+        let root = "Library/Caches/" + chromeProfile + "/Cache/"
+        _ = try markChromeProfile(fixture)
+        let page = try fixture.file(root + chromeEntry, data: chromiumPage())
+        let touched = try fixture.file(root + "0123456789abcdee_0", data: chromiumPage())
+        let source = AppCacheSource()
+        let row = try XCTUnwrap(source.discover(fixture.context()).first)
+        try fixture.file(root + "0123456789abcdee_0", data: chromiumPage(key: "https://changed.test/"))
+        _ = try markChromeProfile(fixture)
+        let result = source.perform(row, fixture.context())
+        XCTAssertFalse(result.done)
+        XCTAssertFalse(result.problems.isEmpty)
+        XCTAssertNotNil(result.partialDeletion)
+        XCTAssertFalse(wtExists(page))
+        XCTAssertTrue(wtExists(touched))
+    }
+
+    func testBrowserThatQuitsLateIsCleanedOnTheNextTry() throws {
+        let fixture = try CacheSourceFixture()
+        let browser = BrowserStub()
+        browser.helpersRunning = true
+        _ = try cachePage(fixture, profile: chromeProfile)
+        let ctx = browserContext(fixture, browser)
+        let row = try XCTUnwrap(AppCacheSource().discover(ctx).first)
+        let session = CleanupBrowserSession(approved: ["com.google.chrome"], controller: browser, timeout: 0)
+        guard case .blocked(.timedOut) = session.prepare(row, ctx) else { return XCTFail("It is still closing") }
+        browser.helpersRunning = false
+        guard case .closed = session.prepare(row, ctx) else { return XCTFail("It closed after all") }
+        XCTAssertFalse(session.isRunning(row, ctx))
+        XCTAssertEqual(browser.requests, 1)
+    }
+
+    func testBrowserClosesWhileOtherRowsRunAndLateOnesCanBeRetried() throws {
+        let fixture = try CacheSourceFixture()
+        let browser = BrowserStub()
+        browser.helpersRunning = true
+        let page = try cachePage(fixture, profile: chromeProfile)
+        let ctx = browserContext(fixture, browser)
+        let engine = CleanupEngine(sources: [AppCacheSource()])
+        var offers: [CleanupRow] = []
+        engine.discoverAll(ctx) { offers = $0 }
+        let session = CleanupBrowserSession(approved: ["com.google.chrome"], controller: browser, timeout: 0.3)
+        var waits: [String] = []
+        session.onWaiting = { name, _ in waits.append(name) }
+        session.beginQuitting(offers, ctx)
+        XCTAssertEqual(browser.requests, 1)
+        XCTAssertEqual(waits, [], "Asking must not wait")
+        guard case .blocked(.timedOut) = session.prepare(offers[0], ctx) else { return XCTFail("It is still closing") }
+        XCTAssertEqual(waits, ["Chrome"])
+        XCTAssertEqual(session.waitForLateQuits(offers, ctx, atMost: 0), [])
+        XCTAssertTrue(wtExists(page))
+        DispatchQueue.global().asyncAfter(deadline: .now() + 0.3) { browser.helpersRunning = false }
+        XCTAssertEqual(session.waitForLateQuits(offers, ctx, atMost: 10).map(\.id), offers.map(\.id))
+        XCTAssertTrue(engine.performMeasured(offers, ctx, browsers: session).allSatisfy { $0.result.done })
+        XCTAssertFalse(wtExists(page))
+        XCTAssertEqual(browser.requests, 1)
+        XCTAssertEqual(browser.reopened, [browser.url])
+    }
+
+    func testCancelingEndsTheWaitWithoutForcingTheBrowser() throws {
+        let fixture = try CacheSourceFixture()
+        let browser = BrowserStub()
+        browser.helpersRunning = true
+        _ = try cachePage(fixture, profile: chromeProfile)
+        let ctx = browserContext(fixture, browser)
+        let row = try XCTUnwrap(AppCacheSource().discover(ctx).first)
+        let session = CleanupBrowserSession(approved: ["com.google.chrome"], controller: browser)
+        session.stopWaiting = { true }
+        guard case .blocked(.timedOut) = session.prepare(row, ctx) else { return XCTFail("It is still closing") }
+        session.reopen()
+        XCTAssertEqual(browser.reopened, [])
+    }
+
+    func testOneFailedUsageInspectionIsRetriedOnce() throws {
+        for failures in [1, 100] {
+            let fixture = try CacheSourceFixture()
+            let browser = BrowserStub()
+            browser.apps = []
+            let page = try cachePage(fixture, profile: chromeProfile)
+            let row = try XCTUnwrap(AppCacheSource().discover(browserContext(fixture, browser)).first)
+            var checks = 0
+            let ctx = browserContext(fixture, browser) { _ in
+                checks += 1
+                return checks <= failures ? nil : []
+            }
+            XCTAssertEqual(AppCacheSource().perform(row, ctx).done, failures == 1)
+            XCTAssertEqual(wtExists(page), failures != 1)
+            if failures != 1 { XCTAssertEqual(checks, 2) }
+        }
     }
 
     private struct CleanupTail: CleanupSource {

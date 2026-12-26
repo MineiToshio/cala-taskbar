@@ -47,15 +47,20 @@ struct XcodeSource: CleanupSource {
         if let reason = row.appBlockReason(current.runningApps) {
             return .init(rowID: row.id, done: false, problems: [reason])
         }
+        guard row.id == "xcode:derived-data", row.source == id, case let .emptyContents(roots, _) = row.operation, roots == row.paths else {
+            return .init(rowID: row.id, done: false, problems: [tx("Xcode: this selection is not valid. Scan again.",
+                                                                  "Xcode: esta selección no es válida. Vuelve a analizar.")])
+        }
         // The scan already validated the contents. Recheck the selected roots
         // only. The descriptor walk compares every entry with its scanned inode.
         let available = Set(candidates(current))
-        guard row.id == "xcode:derived-data", row.source == id,
-              case let .emptyContents(roots, _) = row.operation, roots == row.paths,
-              roots.allSatisfy({ root in
-                  available.contains(root) && row.identities[root] != nil && row.identities[root] == CleanupFS.Identity.read(root)
-              }) else { return .init(rowID: row.id, done: false) }
-        return CacheSourceSupport.perform(row, fresh: [row], ctx: current,
+        guard !current.isCancelled() else {
+            return .init(rowID: row.id, done: false, problems: [tx("The operation was canceled.", "Se canceló la operación.")])
+        }
+        var fresh = row
+        fresh.operation = .emptyContents(roots: roots.filter(available.contains), keep: [])
+        fresh.identities = roots.reduce(into: [:]) { $0[$1] = CleanupFS.Identity.read($1) }
+        return CacheSourceSupport.perform(row, fresh: [fresh], ctx: current,
                                           stopBeforeRemoval: { row.appBlockReason(ctx.refreshRunningApps()) })
     }
 }

@@ -325,6 +325,7 @@ final class CleanupDeletionRun: @unchecked Sendable {
                 active?.phases.append((phase, clock() - current.started))
             case let .filesDeleted(deleted, total):
                 active?.files = Files(deleted: deleted, total: total)
+            case .bytesDeleted: return
             }
             if let active { latest.states[item.id] = .running(active.phase, active.files) }
             revision += 1

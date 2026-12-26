@@ -11,7 +11,11 @@ final class XDGCacheSourceTests: XCTestCase {
                              safety: .review, recognized: true, autoMarkable: false,
                              operation: .emptyContents(roots: [build, logs], keep: []))
         for path in [build, logs, file] { row.identities[path] = try XCTUnwrap(CleanupFS.Identity.read(path)) }
-        let added = try fixture.file("Logs/new")
+        let changed = try fixture.file("Logs/log")
+        row.identities[changed] = try XCTUnwrap(CleanupFS.Identity.read(changed))
+        try FileManager.default.removeItem(atPath: changed)
+        try fixture.file("Logs/placeholder")
+        try fixture.file("Logs/log", data: Data([2]))
         let blocked = CacheSourceSupport.perform(row, fresh: [row], ctx: fixture.context(), stopBeforeRemoval: { "Stopped" })
         XCTAssertNil(blocked.partialDeletion)
         XCTAssertFalse(blocked.done)
@@ -19,12 +23,12 @@ final class XDGCacheSourceTests: XCTestCase {
         let result = CacheSourceSupport.perform(row, fresh: [row], ctx: fixture.context())
         XCTAssertFalse(result.done)
         XCTAssertFalse(wtExists(file))
-        XCTAssertTrue(wtExists(added))
+        XCTAssertTrue(wtExists(changed))
         let bytes = try XCTUnwrap(result.freedBytes)
         XCTAssertGreaterThan(bytes, 0)
         XCTAssertEqual(result.partialDeletion?.deletedFolders, ["Build"])
         XCTAssertEqual(result.partialDeletion?.keptFolders, ["Logs"])
-        XCTAssertTrue(try XCTUnwrap(result.problems.first).hasPrefix(logs + ":"))
+        XCTAssertEqual(result.problems.count, 1)
     }
 
     func testConfiguredCredentialAndModelStorageStayProtectedWithoutAListingSource() throws {

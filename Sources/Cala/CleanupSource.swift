@@ -308,6 +308,7 @@ enum CleanupDeletionPhase: String {
 enum CleanupDeletionUpdate {
     case phase(CleanupDeletionPhase)
     case filesDeleted(Int, total: Int)
+    case bytesDeleted(Int64, total: Int64)
 }
 
 struct CleanupContext {

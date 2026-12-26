@@ -238,10 +238,66 @@ final class ToolCacheSourceTests: XCTestCase {
                 try writer.close()
             }
             let result = try XCTUnwrap(engine.perform([row], ctx).first)
-            XCTAssertFalse(result.done)
-            XCTAssertTrue(result.deletionWasBlocked)
-            XCTAssertTrue(FileManager.default.fileExists(atPath: existing))
+            XCTAssertEqual(result.done, change == "add")
+            XCTAssertEqual(result.deletionWasBlocked, change == "edit")
+            XCTAssertEqual(FileManager.default.fileExists(atPath: existing), change == "edit")
             XCTAssertTrue(FileManager.default.fileExists(atPath: changed))
+            if change == "add" { try FileManager.default.removeItem(atPath: changed); try writeFile(root + "/existing") }
+        }
+    }
+
+    func testOneNewOrTouchedFileKeepsOnlyItself() throws {
+        for change in ["add", "touch"] {
+            let cache = try directory(change)
+            let base = change + "/_cacache/content-v2/sha512/"
+            var files: [String] = []
+            for i in 0..<400 { files.append(try writeFile(base + "\(i % 20)/\(i)")) }
+            runner.respond("npm", ["config", "get", "cache"], [.success(cache)])
+            let ctx = context(["npm"])
+            let row = try XCTUnwrap(source.discover(ctx).only)
+            let kept = try writeFile(change == "add" ? base + "3/new" : base + "0/0")
+            var progress: [Int] = []
+            var observed = ctx
+            observed.deletionProgress = { if case let .filesDeleted(count, _) = $0 { progress.append(count) } }
+            let result = source.perform(row, observed)
+            XCTAssertEqual(result.done, change == "add", result.problems.joined())
+            XCTAssertFalse((result.problems + result.warnings).isEmpty)
+            XCTAssertEqual(files.filter(wtExists), change == "add" ? [] : [kept])
+            XCTAssertTrue(wtExists(kept))
+            XCTAssertGreaterThan(result.freedBytes ?? 0, 0)
+            XCTAssertGreaterThan(progress.count, 2)
+            XCTAssertEqual(progress, progress.sorted())
+            XCTAssertEqual(progress.last, change == "add" ? 400 : 399)
+        }
+    }
+
+    func testReplacedCacheRootKeepsEverything() throws {
+        let cache = try directory("npm")
+        let file = try writeFile("npm/_cacache/content-v2/file")
+        runner.respond("npm", ["config", "get", "cache"], [.success(cache)])
+        let ctx = context(["npm"])
+        let row = try XCTUnwrap(source.discover(ctx).only)
+        try FileManager.default.moveItem(atPath: cache + "/_cacache", toPath: cache + "/old")
+        try writeFile("npm/_cacache/content-v2/file")
+        let result = source.perform(row, ctx)
+        XCTAssertFalse(result.done)
+        XCTAssertTrue(wtExists(file))
+        XCTAssertTrue(wtExists(cache + "/old/content-v2/file"))
+    }
+
+    func testSharedStoresExposeTheirReasonAndSizeAfterMeasuring() throws {
+        for tool in ["pnpm", "uv"] {
+            let store = try directory(tool == "pnpm" ? "store/v11" : "uv-cache")
+            try writeFile(tool == "pnpm" ? "store/v11/files/ab/hash" : "uv-cache/wheels-v5/file")
+            runner.respond(tool, tool == "pnpm" ? ["store", "path"] : ["cache", "dir"], [.success(store)])
+            var ctx = context([tool])
+            ctx.deferChecks = true
+            var measured: CleanupRow?
+            CleanupEngine(sources: [source]).scanProgressively(ctx, include: { _ in true }, onBatch: { _, _ in }, onRow: { measured = $0 })
+            let row = try XCTUnwrap(measured)
+            XCTAssertEqual(row.blockedReason, ToolCacheSource.sharedStore)
+            XCTAssertFalse(row.isSelectable)
+            XCTAssertGreaterThan(row.estimate?.bytes ?? 0, 0)
         }
     }
 
