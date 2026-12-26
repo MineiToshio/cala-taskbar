@@ -2100,7 +2100,9 @@ enum WorktreeCleanupCore {
                   || objects.hasPrefix($0 + "/") || $0 == objects || $0.hasPrefix(objects + "/") }) else { return .storage }
         guard let names = try? FileManager.default.contentsOfDirectory(atPath: admin) else { return .storage }
         // A lock file means that Git is working right now. Removal checks for it, the scan does not keep it as a reason.
-        if let name = names.sorted().first(where: { !recognizedGitData($0) && !$0.hasSuffix(".lock") }) { return .gitData(name) }
+        if let name = names.sorted().first(where: { !recognizedGitData($0) && !$0.hasSuffix(".lock") }) {
+            return name == "modules" ? .submodules : .gitData(name)
+        }
         for record in (index ?? "").split(separator: "\0") {
             guard let tab = record.firstIndex(of: "\t") else { return .storage }
             let fields = record[..<tab].split(separator: " ")
@@ -3219,6 +3221,17 @@ enum WorktreeCleanupCore {
             var isDirectory: Bool { directoryID != nil }
             var hardLinked = false
             var hasMetadata = false
+
+            /// The same file after another of its names was removed: only its change time and link count moved.
+            func isSameFile(as other: Self) -> Bool {
+                func stable(_ version: String) -> [Substring] {
+                    var fields = version.split(separator: ":", omittingEmptySubsequences: false)
+                    if fields.count == 7 { fields.remove(at: 5) }   // See `fileVersion`: the change time.
+                    return fields
+                }
+                return type == S_IFREG && other.type == type && inode == other.inode
+                    && hasMetadata == other.hasMetadata && stable(version) == stable(other.version)
+            }
         }
 
         fileprivate let root: String
@@ -3231,10 +3244,12 @@ enum WorktreeCleanupCore {
         var aggregateCount = 0
 
         func covers(_ current: Self) -> Bool {
-            identity == current.identity && current.entries.allSatisfy { path, entry in
+            let ledger = CleanupFS.ledger.get()
+            return identity == current.identity && current.entries.allSatisfy { path, entry in
                 guard let approved = entries[path] else { return false }
                 if let directory = entry.directoryID { return approved.directoryID == directory }
-                return approved == entry
+                return approved == entry || (approved.hardLinked && approved.isSameFile(as: entry)
+                    && ledger?.removedName(device: identity.device, inode: entry.inode) == true)
             }
         }
 
@@ -4190,26 +4205,6 @@ enum WorktreeCleanupCore {
                           recordDeletedBytes: recordDeletedBytes)
     }
 
-    /// The space each unlink really gives back. A file with several names frees it once, when its last name goes, and
-    /// never while a name outside the deleted folder remains.
-    struct FreedBytes {
-        private var links: [ino_t: (removed: UInt32, total: UInt32)] = [:]
-
-        /// `info`: the entry just before its unlink. Four workers unlink at once, so two names of a file can both be
-        /// read before either is gone and none ever shows a count of 1. The highest count read is the real total.
-        mutating func freed(by info: stat) -> Int64? {
-            let bytes = Int64(info.st_blocks) * 512
-            guard info.st_mode & S_IFMT != S_IFDIR else { return bytes }
-            var link = links[info.st_ino] ?? (0, 0)
-            guard info.st_nlink > 1 || link.total > 0 else { return bytes }
-            let counted = link.total > 0 && link.removed >= link.total
-            link.removed += 1
-            link.total = max(link.total, UInt32(info.st_nlink))
-            links[info.st_ino] = link
-            return !counted && link.removed >= link.total ? bytes : nil
-        }
-    }
-
     private static func removeTree(at parent: Int32, _ name: String, expected: WorktreeDirectoryID,
                            pinned: PinnedInventory, path: String, isCancelled: () -> Bool = { false },
                            authorize: (() -> Bool)? = nil, beforeEntry: ((String) -> Void)? = nil,
@@ -4227,7 +4222,6 @@ enum WorktreeCleanupCore {
         do { try beforeFirstUnlink?() } catch { return error.localizedDescription }
         guard authorize?() != false, !isCancelled(), CleanupFS.stillAtPath(fd, path) else { return changed }
         willDelete?()
-        var links = FreedBytes()
         if let issue = CleanupFS.unlinkContents(fd, device: expected.device, isCancelled: isCancelled,
             lookup: { relative in
                 let key = Data(relative.utf8)
@@ -4235,13 +4229,15 @@ enum WorktreeCleanupCore {
                 beforeEntry?(path + "/" + relative)
                 return (pin.inode, pin.type)
             }, validate: validateEntry, removed: { relative, st in
-                if let bytes = links.freed(by: st) { recordDeletedBytes?(bytes) }
+                let bytes = CleanupFS.recovered(st)
+                if bytes > 0 { recordDeletedBytes?(bytes) }
                 didUnlink?(relative, st.st_mode & S_IFMT == S_IFDIR)
             }) { return issue }
         guard !isCancelled(), fstatat(parent, name, &info, AT_SYMLINK_NOFOLLOW) == 0,
               WorktreeDirectoryID(info) == expected, info.st_uid == geteuid() else { return changed }
         guard unlinkat(parent, name, AT_REMOVEDIR) == 0 else { return errnoText() }
-        recordDeletedBytes?(Int64(info.st_blocks) * 512)
+        CleanupFS.ledger.get()?.note(info)
+        recordDeletedBytes?(CleanupFS.recovered(info))
         didUnlink?("", true)
         return nil
     }

@@ -77,6 +77,37 @@ final class CleanupFSRemovalTests: XCTestCase {
         XCTAssertEqual(ledger.totals, .init(files: 3, recovered: small, sharedElsewhere: large))
     }
 
+    func testRemovingALinkInOneItemIsNotAChangeInAnother() throws {
+        let fixture = try CacheSourceFixture()
+        for edited in [false, true] {
+            let name = edited ? "edited" : "same"
+            let one = try fixture.directory(name + "/one"), two = try fixture.directory(name + "/two")
+            let first = try fixture.file(name + "/one/file", data: Data(repeating: 1, count: 8192))
+            XCTAssertEqual(link(first, two + "/file"), 0)
+            let scanned = try XCTUnwrap(WorktreeCleanupCore.pinnedInventory(two))
+            let firstApproval = try pinned(fixture, [one]), secondApproval = try pinned(fixture, [two])
+            try CleanupFS.ledger.withValue(.init()) {
+                XCTAssertEqual(CleanupFS.emptyContentsMeasured(roots: [one], keep: [], context: firstApproval, verifyVersions: true).problems, [])
+                if edited { try fixture.file(name + "/two/file", data: Data(repeating: 2, count: 8192)) }
+                let now = try XCTUnwrap(WorktreeCleanupCore.pinnedInventory(two))
+                XCTAssertEqual(scanned.covers(now), !edited)
+                let result = CleanupFS.emptyContentsMeasured(roots: [two], keep: [], context: secondApproval, verifyVersions: true, keepingChanges: true)
+                XCTAssertEqual(result.leftovers.isEmpty, !edited)
+                XCTAssertEqual(wtExists(two + "/file"), edited)
+            }
+            // Outside a run, or when someone else removed the link, it still counts as a change.
+            if !edited {
+                let again = try fixture.file("other/one", data: Data(repeating: 1, count: 8192))
+                let folder = try fixture.directory("other/two")
+                XCTAssertEqual(link(again, folder + "/file"), 0)
+                let before = try XCTUnwrap(WorktreeCleanupCore.pinnedInventory(folder))
+                try FileManager.default.removeItem(atPath: again)
+                let after = try XCTUnwrap(WorktreeCleanupCore.pinnedInventory(folder))
+                CleanupFS.ledger.withValue(.init()) { XCTAssertFalse(before.covers(after)) }
+            }
+        }
+    }
+
     func testNewRepositoryKeepsItsWholeFolderAndSymlinksAreNeverFollowed() throws {
         let fixture = try CacheSourceFixture()
         let root = try fixture.directory("cache"), outside = try fixture.directory("outside")

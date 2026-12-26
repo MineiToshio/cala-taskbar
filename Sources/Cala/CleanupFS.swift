@@ -316,6 +316,7 @@ enum CleanupFS {
         private let lock = NSLock()
         private var sums = Totals()
         private var survivors: [Inode: Int64] = [:]
+        private var touched = Set<Inode>()
         private let onChange: ((Totals) -> Void)?
         private var reported: TimeInterval = 0
 
@@ -324,7 +325,14 @@ enum CleanupFS {
 
         var totals: Totals { lock.withLock { sums } }
 
-        fileprivate func note(_ info: stat) {
+        /// Removing one name of a file updates the change time of the others, which can be in another item. That is
+        /// this run's doing, not a change made by someone else.
+        func removedName(device: dev_t, inode: ino_t) -> Bool {
+            lock.withLock { touched.contains(Inode(device: device, number: inode)) }
+        }
+
+        /// `info` must be the state right before the unlink.
+        func note(_ info: stat) {
             lock.lock()
             defer { lock.unlock() }
             let directory = info.st_mode & S_IFMT == S_IFDIR
@@ -333,6 +341,7 @@ enum CleanupFS {
             let allocated = Int64(info.st_blocks) * 512
             sums.recovered += CleanupFS.recovered(info)
             if !directory, info.st_nlink > 1 {
+                touched.insert(key)
                 if survivors.updateValue(allocated, forKey: key) == nil { sums.sharedElsewhere += allocated }
             } else if let shared = survivors.removeValue(forKey: key) {
                 sums.sharedElsewhere -= shared
@@ -615,6 +624,7 @@ enum CleanupFS {
     /// Removing one name of a file updates the change time of its other names. That is this deletion's doing, so
     /// those names are compared by everything else: size, blocks and modification and creation times.
     private final class LinkChanges {
+        private let ledger = CleanupFS.ledger.get()
         private var touched = Set<ino_t>()
         private let lock = NSLock()
 
@@ -625,7 +635,9 @@ enum CleanupFS {
 
         func matches(_ approved: Identity, _ info: stat) -> Bool {
             if approved.matches(info) { return true }
-            return lock.withLock { touched.contains(info.st_ino) } && approved.matchesIgnoringChangeTime(info)
+            let ours = lock.withLock { touched.contains(info.st_ino) }
+                || ledger?.removedName(device: info.st_dev, inode: info.st_ino) == true
+            return ours && approved.matchesIgnoringChangeTime(info)
         }
     }
 
