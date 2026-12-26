@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 /// A private incremental Git bundle. Only branches, remotes and tags in
@@ -330,5 +331,126 @@ struct CleanupBundle: Equatable {
         try FileHandle(fileDescriptor: fd, closeOnDealloc: false).write(contentsOf: result.out)
         guard fsync(fd) == 0, CleanupFS.stillAtPath(dir, directory.path) else { throw Self.unavailable }
         return directory.appendingPathComponent(file).path
+    }
+}
+
+/// Git's own formats, read in this process instead of starting Git once per file.
+enum GitFormat {
+    /// The id `git hash-object --no-filters` gives these exact bytes. No attribute, filter or line-ending rule applies.
+    static func blobID(_ data: Data, sha256: Bool) -> String {
+        let header = Data("blob \(data.count)\0".utf8)
+        if sha256 {
+            var hash = SHA256()
+            hash.update(data: header)
+            hash.update(data: data)
+            return hex(hash.finalize())
+        }
+        var hash = Insecure.SHA1()
+        hash.update(data: header)
+        hash.update(data: data)
+        return hex(hash.finalize())
+    }
+
+    /// Reads exactly `size` bytes of an open file. nil when it is shorter or cannot be read. The caller compares the
+    /// file's version afterwards, which also covers one that grew.
+    static func blobID(of fd: Int32, size: Int64, sha256: Bool) -> String? {
+        sha256 ? blobID(of: fd, size: size, SHA256()) : blobID(of: fd, size: size, Insecure.SHA1())
+    }
+
+    private static func blobID<H: HashFunction>(of fd: Int32, size: Int64, _ function: H) -> String? {
+        guard size >= 0 else { return nil }
+        var hash = function
+        hash.update(data: Data("blob \(size)\0".utf8))
+        let buffer = UnsafeMutableRawBufferPointer.allocate(byteCount: Int(max(1, min(size, 256 * 1024))), alignment: 16)
+        defer { buffer.deallocate() }
+        var offset: Int64 = 0
+        while offset < size {
+            let n = pread(fd, buffer.baseAddress, Int(min(Int64(buffer.count), size - offset)), offset)
+            if n < 0 && errno == EINTR { continue }
+            guard n > 0 else { return nil }
+            hash.update(bufferPointer: UnsafeRawBufferPointer(rebasing: buffer[..<n]))
+            offset += Int64(n)
+        }
+        return hex(hash.finalize())
+    }
+
+    private static func hex<D: Sequence>(_ digest: D) -> String where D.Element == UInt8 {
+        let digits = Array("0123456789abcdef".utf8)
+        var text = [UInt8]()
+        text.reserveCapacity(64)
+        for byte in digest {
+            text.append(digits[Int(byte >> 4)])
+            text.append(digits[Int(byte & 15)])
+        }
+        return String(decoding: text, as: UTF8.self)
+    }
+
+    /// What an index says, without the file times, sizes and caches that `git status` rewrites: for each entry its
+    /// path, mode, object, conflict stage and flags (assume-unchanged, skip-worktree, intent-to-add), and any
+    /// extension that is not a known cache. nil when a part is not understood, so the caller cannot call it unchanged.
+    static func indexMeaning(_ data: Data, sha256: Bool) -> Data? {
+        let idLength = sha256 ? 32 : 20
+        return data.withUnsafeBytes { bytes -> Data? in
+            func number(_ at: Int, _ count: Int) -> Int { bytes[at..<(at + count)].reduce(0) { $0 << 8 | Int($1) } }
+            let end = bytes.count - idLength // The last bytes are a checksum of the file.
+            guard end >= 12, bytes[..<4].elementsEqual("DIRC".utf8) else { return nil }
+            let version = number(4, 4), count = number(8, 4)
+            guard (2...4).contains(version) else { return nil }
+            var hash = SHA256(), at = 12, path = [UInt8]()
+            func add(_ value: Int) { withUnsafeBytes(of: UInt64(value).bigEndian) { hash.update(bufferPointer: $0) } }
+            add(count)
+            for _ in 0..<count {
+                let start = at
+                // Ten 4-byte fields: only the seventh, the mode, is content.
+                guard end - at >= 40 + idLength + 2 else { return nil }
+                let mode = number(at + 24, 4), id = (at + 40)..<(at + 40 + idLength)
+                at = id.upperBound
+                var flags = number(at, 2)
+                at += 2
+                if flags & 0x4000 != 0 {
+                    guard version >= 3, end - at >= 2 else { return nil }
+                    flags |= number(at, 2) << 16
+                    at += 2
+                }
+                if version == 4 {
+                    // Each path only stores what differs from the previous one.
+                    var drop = 0, first = true
+                    while true {
+                        guard at < end, drop < 1 << 32 else { return nil }
+                        let byte = Int(bytes[at])
+                        at += 1
+                        drop = ((first ? 0 : drop + 1) << 7) | (byte & 0x7f)
+                        first = false
+                        if byte & 0x80 == 0 { break }
+                    }
+                    guard drop <= path.count else { return nil }
+                    path.removeLast(drop)
+                } else { path.removeAll(keepingCapacity: true) }
+                guard let zero = bytes[at..<end].firstIndex(of: 0) else { return nil }
+                path.append(contentsOf: bytes[at..<zero])
+                at = version == 4 ? zero + 1 : start + ((zero - start) / 8 + 1) * 8
+                guard at <= end, !path.isEmpty else { return nil }
+                add(mode)
+                add(flags & ~0x4fff)
+                hash.update(bufferPointer: UnsafeRawBufferPointer(rebasing: bytes[id]))
+                add(path.count)
+                hash.update(data: path)
+            }
+            while at < end {
+                guard end - at >= 8 else { return nil }
+                let name = String(decoding: bytes[at..<(at + 4)], as: UTF8.self), size = number(at + 4, 4)
+                at += 8
+                guard size <= end - at else { return nil }
+                defer { at += size }
+                // Tree ids, untracked files, file system events and offsets, all rebuilt from what is above.
+                if ["TREE", "UNTR", "FSMN", "EOIE", "IEOT"].contains(name) { continue }
+                // A split index keeps entries in another file.
+                guard name != "link" else { return nil }
+                hash.update(data: Data(name.utf8))
+                add(size)
+                hash.update(bufferPointer: UnsafeRawBufferPointer(rebasing: bytes[at..<(at + size)]))
+            }
+            return Data(hash.finalize())
+        }
     }
 }
