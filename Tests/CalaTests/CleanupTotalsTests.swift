@@ -25,11 +25,11 @@ final class CleanupTotalsTests: XCTestCase {
         return size.hasPrefix("\u{2212}") ? -value : value
     }
 
-    /// Selected must be exactly the sum of what follows. "Recovered on top" is not part of the selection.
+    /// Selected must be exactly the sum of what follows. "Extra space recovered" is not part of the selection.
     private func gap(_ breakdown: CleanupDeletionBreakdown) throws -> Decimal {
         let lines = breakdown.lines
         let rest = try lines.dropFirst().reduce(Decimal(0)) {
-            $1.title == tx("Recovered on top", "Recuperado de más") ? $0 - (try read($1.size)) : $0 + (try read($1.size))
+            $1.title == tx("Extra space recovered", "Recuperado de más") ? $0 - (try read($1.size)) : $0 + (try read($1.size))
         }
         return try read(lines[0].size) - rest
     }
@@ -200,6 +200,51 @@ final class CleanupTotalsTests: XCTestCase {
             XCTAssertEqual(record["nextStep"] as? String, step, id)
         }
         XCTAssertGreaterThanOrEqual(steps.count, 7, "Each source has its own advice")
+    }
+
+    // MARK: What the window says
+
+    func testTheResultCountsEachOutcomeOnceAndCallsWhatWasNotRunTheSameEverywhere() {
+        let items = ["a", "b", "c", "d"].map { CleanupDeletionRun.Item(id: $0, name: $0, path: nil, estimatedBytes: 1_000) }
+        let run = CleanupDeletionRun(items: items, logger: { _ in })
+        XCTAssertTrue(run.begin(items[0]))
+        run.finish(deleted: true, bytes: 1_000, reason: nil)
+        XCTAssertTrue(run.begin(items[1]))
+        run.finish(deleted: false, bytes: 0, reason: "Busy.", kept: false)
+        run.requestCancel()
+        run.complete(.init(result: .init(freed: 1_000, browserIssues: [], skipped: 1), removedWorktrees: [], processedOfferIDs: []))
+        let snapshot = run.snapshot(), notRun = tx("Not run", "Sin ejecutar")
+        XCTAssertEqual(snapshot.counts, tx("Deleted: 1 · Failed: 1 · Not run: 2", "Borrados: 1 · Fallidos: 1 · Sin ejecutar: 2"))
+        XCTAssertEqual(snapshot.text(for: items[3]), notRun)
+        XCTAssertTrue(snapshot.breakdown.lines.contains { $0.title == notRun })
+        XCTAssertFalse(snapshot.breakdown.lines.contains { $0.title == tx("Kept", "Conservado") }, "Nothing was kept: one failed")
+    }
+
+    func testProgressShowsGroupedFilesWithTheirBytes() {
+        let previous = appLanguageOverride
+        defer { appLanguageOverride = previous }
+        let item = CleanupDeletionRun.Item(id: "a", name: "a", path: nil, estimatedBytes: 646_700_000)
+        let run = CleanupDeletionRun(items: [item], logger: { _ in })
+        XCTAssertTrue(run.begin(item))
+        appLanguageOverride = "en"
+        XCTAssertEqual(run.snapshot().deletionText(.init(deleted: 0, total: 18_002)), "0 of 18,002 files deleted")
+        run.report(.bytesDeleted(281_000_000, total: 646_700_000))
+        XCTAssertEqual(run.snapshot().deletionText(.init(deleted: 17_421, total: 18_002)), "17,421 of 18,002 files deleted · 281 MB of 646.7 MB")
+        appLanguageOverride = "es"
+        XCTAssertEqual(run.snapshot().deletionText(.init(deleted: 17_421, total: 18_002)), "17.421 de 18.002 archivos borrados · 281 MB de 646,7 MB")
+    }
+
+    func testFileSyncIsNeverSomethingToClose() {
+        func owner(_ name: String) -> WorktreeProcessUsage.Owner { .init(pid: 900, name: name, identity: nil) }
+        let sync = owner("fileproviderd"), node = owner("node")
+        XCTAssertEqual(CleanupNextStep.free([sync]), .waitForSync)
+        XCTAssertEqual(CleanupNextStep.free([sync, node]), .closeApps)
+        XCTAssertEqual(CleanupNextStep.free([node]), .closeApps)
+        for text in [CleanupUse.inUse(by: [sync]), CleanupStatus.observedUse(sync, protected: true).label,
+                     CleanupStatus.observedUse(sync, protected: true).detail ?? "", CleanupUse.inUse(by: [sync, node])] {
+            XCTAssertFalse(text.contains("fileproviderd"), text)
+        }
+        XCTAssertTrue(CleanupUse.inUse(by: [sync]).contains("iCloud"))
     }
 
     // MARK: Canceling between the parts of one row

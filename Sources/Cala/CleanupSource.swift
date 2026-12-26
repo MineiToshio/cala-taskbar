@@ -541,7 +541,7 @@ enum CleanupTiming {
 
 /// What the owner can do about something that was kept.
 enum CleanupNextStep: Equatable {
-    case scanAgain, tryAgain, closeApps, quit(String), otherAccount
+    case scanAgain, tryAgain, closeApps, waitForSync, quit(String), otherAccount
     case codex, claude, docker, xcode, cache, project, worktree
 
     var text: String {
@@ -552,6 +552,8 @@ enum CleanupNextStep: Equatable {
             return tx("Scan again and retry.", "Vuelve a analizar e inténtalo otra vez.")
         case .closeApps:
             return tx("Close what is using it and scan again.", "Cierra lo que lo está usando y vuelve a analizar.")
+        case .waitForSync:
+            return tx("Wait for the sync to finish and scan again.", "Espera a que termine la sincronización y vuelve a analizar.")
         case .quit(let name):
             return tx("Quit \(name) yourself and scan again.", "Cierra \(name) y vuelve a analizar.")
         case .otherAccount:
@@ -576,6 +578,11 @@ enum CleanupNextStep: Equatable {
             return tx("Scan again and retry. Don’t delete the folder by hand: Git would keep a broken record of it. Any work Cala saved is in “Recover a worktree…”.",
                       "Vuelve a analizar e inténtalo otra vez. No borres la carpeta a mano: Git guardaría un registro roto. Lo que Cala haya guardado está en «Recuperar un worktree…».")
         }
+    }
+
+    /// Nobody can close the service that syncs iCloud Drive and similar folders. It lets go when it finishes.
+    static func free(_ users: Set<WorktreeProcessUsage.Owner>) -> Self {
+        users.contains { !$0.isFileSync } ? .closeApps : .waitForSync
     }
 
     static func after(_ reason: String) -> Self {
@@ -607,7 +614,10 @@ enum CleanupUse {
     }
 
     static func inUse(by users: Set<WorktreeProcessUsage.Owner>) -> String {
-        tx("In use by \(names(users)).", "En uso por \(names(users)).")
+        guard users.isEmpty || users.contains(where: { !$0.isFileSync }) else {
+            return tx("iCloud or another file sync is using it.", "iCloud u otra sincronización de archivos lo está usando.")
+        }
+        return tx("In use by \(names(users)).", "En uso por \(names(users)).")
     }
 
     static func notClosed(_ users: Set<WorktreeProcessUsage.Owner>) -> String {
@@ -616,5 +626,8 @@ enum CleanupUse {
 }
 
 extension WorktreeProcessUsage.Owner {
-    var cleanupName: String { isGitFSMonitor ? "Git fsmonitor" : name }
+    var isFileSync: Bool { ["fileproviderd", "bird"].contains(name) }
+    var cleanupName: String {
+        isGitFSMonitor ? "Git fsmonitor" : isFileSync ? tx("file sync", "sincronización de archivos") : name
+    }
 }

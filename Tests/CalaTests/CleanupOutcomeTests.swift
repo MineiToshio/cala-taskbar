@@ -103,6 +103,7 @@ final class CleanupOutcomeTests: XCTestCase {
         let tools = try XCTUnwrap(model.visibleSections.first { $0.id == "programming" }?.children.first { $0.id == "tools" })
         let leaf = try XCTUnwrap(tools.children.first)
         XCTAssertEqual(leaf.rowStatus?.detail, ToolCacheSource.sharedStore)
+        XCTAssertEqual(leaf.inlineDetail, ToolCacheSource.sharedStore)
         XCTAssertNil(leaf.item)
         XCTAssertFalse(model.canToggle(leaf))
         XCTAssertFalse(model.canToggle(tools))
@@ -216,7 +217,7 @@ final class CleanupOutcomeTests: XCTestCase {
         XCTAssertNotNil(model.requestRemoval())
         run(model)
         let breakdown = try XCTUnwrap(model.result?.breakdown)
-        XCTAssertFalse(breakdown.lines.contains { $0.title == tx("Recovered on top", "Recuperado de más") }, "\(breakdown.lines)")
+        XCTAssertFalse(breakdown.lines.contains { $0.title == tx("Extra space recovered", "Recuperado de más") }, "\(breakdown.lines)")
         XCTAssertEqual([breakdown.deleted, breakdown.retained.bytes, breakdown.difference], [16_384, 16_384, 0])
     }
 
@@ -268,6 +269,43 @@ final class CleanupOutcomeTests: XCTestCase {
         XCTAssertEqual([breakdown.deleted, breakdown.retained.bytes, breakdown.pending.bytes], [4096, 0, 4096])
     }
 
+    func testSomethingKeptOnPurposeIsNotReportedAsAFailure() throws {
+        let source = Source(id: .xcode, action: { row, ctx in
+            guard row.id == "xcode:failed" else {
+                return .init(rowID: row.id, done: false, problems: ["It changed."], freedBytes: 0, deletionWasBlocked: true)
+            }
+            ctx.deletionProgress?(.phase(.deleting))
+            return .init(rowID: row.id, done: false, problems: ["Move failed."], freedBytes: 0)
+        })
+        for (ids, failures) in [(["kept"], 0), (["kept", "failed"], 1)] {
+            for id in ids { try file(id + "/data", 8192) }
+            let model = CleanupModel(scanContext: context(), cleanupSources: [source])
+            model.filter = .all
+            model.rows = ids.map { offer($0, root: base + "/" + $0) }
+            model.toggleAllSelection()
+            XCTAssertNotNil(model.requestRemoval())
+            run(model)
+            let notes = try XCTUnwrap(model.result?.notes), failure = tx("1 item could not be fully deleted.", "No se pudo eliminar 1 elemento por completo.")
+            XCTAssertEqual(notes.filter { $0 == failure }.count, failures, "\(notes)")
+            XCTAssertTrue(notes.contains("It changed."))
+            XCTAssertEqual(model.result?.skipped, ids.count)
+        }
+    }
+
+    /// The free space of the Mac does not include what is freed inside Docker's own disk.
+    func testDockerIsNotPromisedAsFreeSpaceOfTheMac() {
+        var docker = offer("images", root: "/x", bytes: 6_300_000_000)
+        docker = CleanupRow(id: "docker:images", source: .docker, title: "Images", detail: "", paths: [], measureRoots: [], safety: .review,
+                            recognized: true, autoMarkable: false, estimate: docker.estimate, operation: .commands([]))
+        let model = CleanupModel()
+        model.filter = .all
+        model.rows = [docker]
+        XCTAssertEqual(model.selectedDockerBytes, 0)
+        model.toggleAllSelection()
+        XCTAssertEqual(model.summary.freed, 6_300_000_000)
+        XCTAssertEqual(model.selectedDockerBytes, 6_300_000_000)
+    }
+
     func testXcodeOpenBlocksItsRowAndSaysSo() throws {
         let apps = [RunningAppInfo(bundleID: "com.apple.dt.Xcode", name: "Xcode", executableName: nil)]
         var row = offer("derived-data", root: "/x", bytes: 9_000_000_000)
@@ -284,6 +322,7 @@ final class CleanupOutcomeTests: XCTestCase {
             let leaf = try XCTUnwrap(group.children.first, name)
             XCTAssertNil(leaf.item, name)
             XCTAssertEqual(leaf.rowStatus?.detail, row.appBlockReason(apps), name)
+            XCTAssertEqual(leaf.inlineDetail, row.appBlockReason(apps), "The reason is in the row")
             model.toggleAllSelection()
             XCTAssertNil(model.requestRemoval(), name)
         }

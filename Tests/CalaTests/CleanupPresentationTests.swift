@@ -116,7 +116,8 @@ final class CleanupPresentationTests: XCTestCase {
                            "Cala no pudo revisar estos proyectos, así que no ofrece sus worktrees. Aquí no se borra nada.")
             let row = try XCTUnwrap(section.children.first)
             XCTAssertEqual(row.title, "acme-web")
-            XCTAssertEqual(row.rowStatus?.label, problem.message)
+            XCTAssertEqual(row.rowStatus?.label, "Sin revisar")
+            XCTAssertEqual(row.inlineDetail, problem.message)
             XCTAssertEqual(row.facts.compactMap(\.detail), [problem.message])
             XCTAssertTrue(row.items.isEmpty)
 
@@ -152,7 +153,7 @@ final class CleanupPresentationTests: XCTestCase {
             let nodes = sections.flatMap(descendants)
             let leaves = nodes.filter { $0.kind == .item }
             XCTAssertEqual(leaves.count, 12)
-            XCTAssertTrue(leaves.allSatisfy { $0.status != nil && $0.inlineDetail == nil })
+            XCTAssertTrue(leaves.allSatisfy { $0.status != nil && ($0.inlineDetail != nil) == $0.diagnostic })
             XCTAssertTrue(nodes.filter { $0.kind != .item }.allSatisfy { $0.status == nil && model.expansion.isExpanded($0) })
             XCTAssertEqual(leaves.compactMap { $0.rowSharedAccess?.label(accountName: accountName) }.count, 9)
             XCTAssertEqual(model.hiddenWorktreeFootnote, "2 worktrees son de \(accountName(accountID)). Bórralos desde esa cuenta.")
@@ -175,7 +176,9 @@ final class CleanupPresentationTests: XCTestCase {
             XCTAssertEqual(confirmation.title, "¿Liberar ≈ 9,14 GB?")
             let pending = CleanupConfirmation(offers: [], worktrees: [], total: .init(freed: 300_000_000, isProvisional: true))
             XCTAssertEqual(pending.title, "¿Liberar espacio?")
-            XCTAssertEqual(confirmation.deletionNotice, "Se borrarán 5 elementos para siempre.")
+            XCTAssertEqual(confirmation.deletionNotice, "Se borrarán 5 elementos. No irán a la Papelera.")
+            XCTAssertEqual(confirmation.recoveryNotice, "Durante 30 días puedes recuperar los cambios y commits de \(confirmation.worktreeCount) worktrees.")
+            XCTAssertNil(pending.recoveryNotice)
             XCTAssertEqual(confirmation.lossNotice, "3 tienen archivos sin copia que se perderán.")
             XCTAssertEqual(confirmation.processQuitNotice, "Cala cerrará: git (se puede perder lo no guardado).")
 

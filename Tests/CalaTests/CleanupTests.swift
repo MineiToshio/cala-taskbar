@@ -596,8 +596,8 @@ final class CleanupTests: XCTestCase {
         XCTAssertEqual(result.freedText, "Liberaste \(diskBytes(summary.freed))")
         XCTAssertEqual(result.title, "Listo")
         XCTAssertEqual(result.notes.count, 3)
-        XCTAssertTrue(result.notes.contains("Chrome no se cerró a tiempo; no se limpió"))
-        XCTAssertTrue(result.notes.contains("Firefox se abrió; no se limpió"))
+        XCTAssertTrue(result.notes.contains("Chrome no se cerró a tiempo y su caché no se limpió."))
+        XCTAssertTrue(result.notes.contains("Firefox se abrió y su caché no se limpió."))
         appLanguageOverride = "en"
         XCTAssertEqual(result.title, "Done")
         XCTAssertEqual(summary.title, "Free up \(diskBytes(summary.freed))")
@@ -875,6 +875,24 @@ final class CleanupTests: XCTestCase {
         let confirmation = try XCTUnwrap(model.requestRemoval())
         XCTAssertEqual(confirmation.count, 1)
         XCTAssertNil(confirmation.processQuitNotice)
+    }
+
+    /// The lock alone would leave it selectable, so it is not what the row has to explain. The section counts it too.
+    func testALockedWorktreeThatCannotBeDeletedShowsTheRealReason() throws {
+        let sb = try WTSandbox()
+        for name in ["one", "two"] { try sb.addWorktree(sb.base + "/" + name, branch: name) }
+        try sb.git(["worktree", "lock", "--reason", "manual", sb.base + "/one"])
+        var rows = try ["one", "two"].map {
+            WorktreeRow(repoRoot: sb.repo, mainBranch: "main", node: try WTCases.node(sb, sb.base + "/" + $0), deleteBytes: 100)
+        }
+        rows[0].node.deletionObstacle = .submodules
+        let model = CleanupModel()
+        model.filter = .all
+        model.worktrees = rows
+        let section = try XCTUnwrap(model.visibleSections.first)
+        XCTAssertEqual(section.childCount, "2")
+        let leaves = try XCTUnwrap(section.children.first).children
+        XCTAssertEqual(leaves.map(\.inlineDetail), [WorktreeDeletionObstacle.submodules.text, nil])
     }
 
     func testLockedWorktreeInUseShowsBothWarnings() throws {

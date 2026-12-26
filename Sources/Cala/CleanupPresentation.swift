@@ -52,7 +52,13 @@ struct CleanupStatus: Equatable {
     }
 
     static func observedUse(_ owner: WorktreeProcessUsage.Owner?, protected: Bool) -> Self {
-        .init(.caution, "power", owner.map { tx("In use: \($0.cleanupName)", "En uso: \($0.cleanupName)") } ?? tx("In use", "En uso"),
+        if let owner, owner.isFileSync {
+            return .init(.caution, "arrow.triangle.2.circlepath", tx("Syncing", "Sincronizando"),
+                         tx("iCloud or another file sync is using this folder. Wait for it to finish and scan again.",
+                            "iCloud u otra sincronización de archivos usa esta carpeta. Espera a que termine y vuelve a analizar."),
+                         kind: .process)
+        }
+        return .init(.caution, "power", owner.map { tx("In use: \($0.cleanupName)", "En uso: \($0.cleanupName)") } ?? tx("In use", "En uso"),
               owner.map {
                   protected
                       ? tx("In use by \($0.cleanupName). Cala can’t safely quit the process, so this item will be kept.",

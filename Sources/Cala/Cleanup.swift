@@ -429,7 +429,7 @@ enum WorktreeRemoval {
                              home: String) -> (reason: String, next: CleanupNextStep) {
         guard let snapshot, !snapshot.ownInspectionFailed else { return (CleanupUse.notChecked, .scanAgain) }
         let new = snapshot.users(in: row.id).subtracting(row.isInUse ? row.processUsers : [])
-        if !new.isEmpty { return (CleanupUse.inUse(by: new), .closeApps) }
+        if !new.isEmpty { return (CleanupUse.inUse(by: new), .free(new)) }
         return (tx("Who can use this folder changed after the scan.", "Cambió quién puede usar esta carpeta después del análisis."), .scanAgain)
     }
 
@@ -472,7 +472,7 @@ enum WorktreeRemoval {
             }
             guard !usage.isEmpty else { return [] }
             guard allowTermination, row.processUsers.allSatisfy(\.canTerminate) else {
-                refusals[path] = (CleanupUse.inUse(by: usage), .closeApps)
+                refusals[path] = (CleanupUse.inUse(by: usage), .free(usage))
                 return nil
             }
             let matches = WorktreeCleanupCore.matchesScan(row.node) && row.node.ownershipVerified && row.node.otherOwner == nil
@@ -493,7 +493,7 @@ enum WorktreeRemoval {
                let snapshot = captureUsage()
                let usage = approvedUsage(row, snapshot: snapshot, home: home)
                if usage == [] { return true }
-               refusals[row.id] = usage.map { (CleanupUse.inUse(by: $0), .closeApps) } ?? usageProblem(row, snapshot: snapshot, home: home)
+               refusals[row.id] = usage.map { (CleanupUse.inUse(by: $0), .free($0)) } ?? usageProblem(row, snapshot: snapshot, home: home)
                return false
            }, refusal: { refusals[$0] }, entryOwner: entryOwner, didFinish: didFinish)
     }
@@ -918,7 +918,14 @@ struct CleanupNode: Identifiable {
         hasUnbackedLoss && rowStatus?.label.localizedCaseInsensitiveContains(tx("not backed up", "sin copia")) != true
             && rowStatus?.label != tx("No backup", "Sin copia")
     }
-    var inlineDetail: String? { removalDetail ?? (kind == .item ? nil : detail) }
+    var inlineDetail: String? { removalDetail ?? (kind == .item ? blockedDetail : detail) }
+
+    /// A row without a checkbox says why under its name, unless its status already says the same.
+    private var blockedDetail: String? {
+        // The status can be about something else, for example a lock, which alone does not block it.
+        guard diagnostic, let reason = detail ?? status?.detail, reason != status?.label else { return nil }
+        return reason
+    }
 
     var checking: Bool {
         if case .worktree(let row) = item { return row.checkingState }
@@ -948,9 +955,11 @@ struct CleanupNode: Identifiable {
         let leaves = item.map { [$0] } ?? groupedItems + node.children.flatMap(\.items)
         node.cachedItems = leaves
         node.selectableItems = Self.bulkItems(leaves)
-        if id == "worktrees" || id == "dependencies" { node.childCount = String(leaves.count) }
+        if id == "worktrees" || id == "dependencies" { node.childCount = String(node.leafCount) }
         return node
     }
+    /// Every row under this one, also those that cannot be selected.
+    private var leafCount: Int { children.isEmpty ? 1 : children.reduce(0) { $0 + $1.leafCount } }
     var canExpand: Bool { !children.isEmpty }
     var expandableNodes: [Self] { (canExpand ? [self] : []) + children.flatMap(\.expandableNodes) }
 
@@ -1077,6 +1086,7 @@ struct CleanupConfirmation: Identifiable {
     let id = UUID()
     let total: CleanupSummary
     let count: Int
+    let worktreeCount: Int
     let itemsWithLosses: Int
     let approvedBrowserIDs: Set<String>
     private let quitNames: [(name: String, processes: Int)]
@@ -1087,6 +1097,7 @@ struct CleanupConfirmation: Identifiable {
     init(offers: [CleanupRow], worktrees: [WorktreeRow], total: CleanupSummary, apps: [RunningAppInfo] = [],
          accountName: (uid_t) -> String? = CleanupSharedAccess.accountName) {
         self.total = total
+        worktreeCount = worktrees.count
         count = worktrees.count + Set(offers.map { CleanupItem.offer($0).selectionID }).count
         itemsWithLosses = worktrees.filter(\.hasUnbackedLoss).count
             + Set(offers.filter(\.hasUnbackedLoss).map { CleanupItem.offer($0).selectionID }).count
@@ -1123,9 +1134,25 @@ struct CleanupConfirmation: Identifiable {
     }
 
     var deletionNotice: String {
-        count == 1
+        // Worktrees leave a copy that can be recovered, so "permanently" would not be true for them.
+        guard worktreeCount == 0 else {
+            return count == 1
+                ? tx("1 item will be deleted. It won’t go to the Trash.", "Se borrará 1 elemento. No irá a la Papelera.")
+                : tx("\(count) items will be deleted. They won’t go to the Trash.", "Se borrarán \(count) elementos. No irán a la Papelera.")
+        }
+        return count == 1
             ? tx("1 item will be permanently deleted.", "Se borrará 1 elemento para siempre.")
             : tx("\(count) items will be permanently deleted.", "Se borrarán \(count) elementos para siempre.")
+    }
+
+    var recoveryNotice: String? {
+        guard worktreeCount > 0 else { return nil }
+        let days = Int(CleanupBundle.lifetime / 86_400)
+        return worktreeCount == 1
+            ? tx("For \(days) days you can recover the changes and commits of 1 worktree.",
+                 "Durante \(days) días puedes recuperar los cambios y commits de 1 worktree.")
+            : tx("For \(days) days you can recover the changes and commits of \(worktreeCount) worktrees.",
+                 "Durante \(days) días puedes recuperar los cambios y commits de \(worktreeCount) worktrees.")
     }
 
     var lossNotice: String? {
@@ -1164,6 +1191,8 @@ struct CleanupResult: Identifiable {
     var freed: Int64
     var browserIssues: [BrowserCleanupIssue]
     var skipped: Int
+    /// Of those, the ones that failed. What was kept on purpose already says why.
+    var failed: Int? = nil
     var cleanupNotes: [String] = []
     var integrityWarnings: [String] = []
     var breakdown: CleanupDeletionBreakdown? = nil
@@ -1178,11 +1207,12 @@ struct CleanupResult: Identifiable {
         var lines: [String] = []
         lines += cleanupNotes
         lines += browserIssues.map(\.message).sorted()
-        if skipped == 1 {
+        let failed = failed ?? skipped
+        if failed == 1 {
             lines.append(tx("1 item could not be fully deleted.", "No se pudo eliminar 1 elemento por completo."))
-        } else if skipped > 1 {
-            lines.append(tx("\(skipped) items could not be fully deleted.",
-                            "No se pudieron eliminar \(skipped) elementos por completo."))
+        } else if failed > 1 {
+            lines.append(tx("\(failed) items could not be fully deleted.",
+                            "No se pudieron eliminar \(failed) elementos por completo."))
         }
         return lines
     }
@@ -2624,6 +2654,11 @@ final class CleanupModel: ObservableObject {
                        isProvisional: estimatingSelection && jointSelection, incomplete: unmeasured.contains(where: \.sizeUnavailable))
     }
 
+    /// The part of `summary.freed` that is freed inside Docker. macOS may not get it back.
+    var selectedDockerBytes: Int64 {
+        selectedRows.filter { $0.source == .docker && $0.estimate?.kind == .exact }.reduce(0) { $0 + ($1.estimate?.bytes ?? 0) }
+    }
+
     private func refreshSelectionSize(force: Bool = false) {
         // One rule for everything that is a folder: walk it and count shared blocks once. Conversations and
         // tools without folders have no overlap to resolve, so their own figure is added.
@@ -3061,7 +3096,7 @@ final class CleanupModel: ObservableObject {
             }.reduce(0) { $0 + max(0, $1.result.skippedItems ?? 1) }
             notes += attempted.filter { !$0.result.done }.flatMap { $0.result.problems } + executions.flatMap(\.result.warnings)
             let final = run.snapshot()
-            let result = CleanupResult(freed: final.freed, browserIssues: browsers, skipped: skipped,
+            let result = CleanupResult(freed: final.freed, browserIssues: browsers, skipped: skipped, failed: final.unfinished,
                                        cleanupNotes: notes, integrityWarnings: integrityWarnings, breakdown: final.breakdown)
             run.complete(.init(result: result, removedWorktrees: removed, processedOfferIDs: executions.map(\.result.rowID),
                                diskChange: before.flatMap { start in after.map { $0 - start } }, discovery: discovery))
@@ -3280,7 +3315,7 @@ extension CleanupModel {
                 children: projects.keys.sorted().compactMap { path in projects[path].map { worktreeProject(path, $0) } })
         case "scan-issues":
             let issues = worktreeProblems.map { problem in
-                let reason = CleanupStatus.unverified(problem.message, label: problem.message)
+                let reason = CleanupStatus.unverified(problem.message, label: tx("Not checked", "Sin revisar"))
                 return CleanupNode(id: "worktree-problem:" + problem.repoRoot, title: problem.repoName,
                                    status: reason, facts: [reason], help: problem.repoRoot, diagnostic: true)
             }
@@ -3352,8 +3387,8 @@ extension CleanupModel {
         let facts = row.cleanupFacts
         let title = row.isGoCache ? tx("Go build cache", "Caché de compilación de Go") : row.confirmationName
         return CleanupNode(id: row.id, title: title, date: row.lastUsed.map { CleanupWindowText.age($0) },
-                           status: facts.first, facts: facts, removalResults: removalDetails[row.id].map { [$0] } ?? [],
-                           help: row.detail, item: row.isShownBlocked ? nil : .offer(row), diagnostic: row.isShownBlocked,
+                           status: facts.first, facts: facts, detail: row.blockedReason ?? row.openAppReason,
+                           removalResults: removalDetails[row.id].map { [$0] } ?? [], help: row.detail, item: row.isShownBlocked ? nil : .offer(row), diagnostic: row.isShownBlocked,
                            diagnosticSharedAccess: row.isShownBlocked ? row.sharedAccess : nil)
     }
 
@@ -3380,7 +3415,7 @@ extension CleanupModel {
                 let facts = row.cleanupFacts()
                 return CleanupNode(id: row.id, title: row.displayName,
                     date: row.lastActivity.map { CleanupWindowText.age($0) },
-                    status: facts.first, facts: facts, projectPrefix: name,
+                    status: facts.first, facts: facts, detail: row.deletionObstacle?.status.detail, projectPrefix: name,
                     removalResults: removalDetails[row.id].map { [$0] } ?? [], help: row.id,
                     item: row.canSelectForCleanup ? .worktree(row) : nil, diagnostic: !row.canSelectForCleanup,
                     diagnosticSharedAccess: row.canSelectForCleanup ? nil : row.sharedAccess)
@@ -3783,7 +3818,8 @@ private struct CleanupNodeView: View {
                         Color.clear.accessibilityHidden(true)
                         statusColumn
                     }
-                    .frame(width: node.showsAgePicker ? 190 : 182, height: 22)
+                    .frame(width: node.showsAgePicker ? 190 : 182)
+                    .frame(minHeight: 22)
                 }
                 CleanupSizeColumn(node: node, model: model, observation: model.sizeObservation(node.id),
                                   selectionRevision: selectionRevision)
@@ -3791,7 +3827,9 @@ private struct CleanupNodeView: View {
             }
             .padding(.leading, 8)
             .padding(.trailing, 16)
-            .frame(height: isSection ? 40 : 32)
+            .padding(.vertical, 4)
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(minHeight: isSection ? 40 : 32)
             .contentShape(Rectangle())
             .background(.primary.opacity(hovered && node.kind == .item ? 0.045 : 0))
             .onHover { hovered = $0 }
@@ -3863,26 +3901,49 @@ private struct CleanupNodeView: View {
         }
     }
 
+    /// Names are never cut: what does not fit on one line goes below, and a long name wraps.
     private func titleLabel(underlined: Bool) -> some View {
-        HStack(spacing: 7) {
-            if indent == 0, let project = node.projectPrefix {
-                Text(project).foregroundStyle(.secondary)
-                Image(systemName: "chevron.right").font(.system(size: 8)).foregroundStyle(.tertiary).accessibilityHidden(true)
-            }
-            Text(node.title).underline(underlined)
-                .font(.system(size: isSection ? 14 : 13, weight: node.kind == .item ? .regular : .semibold))
-                .layoutPriority(1)
-            if let subtitle = node.subtitle {
-                Text(subtitle).underline(underlined).font(.caption).foregroundStyle(.secondary)
-            }
-            if let label = node.rowSharedAccess?.label(accountName: model.accountName) {
-                Text(label).font(.caption).foregroundStyle(.secondary)
-                    .accessibilityIdentifier("cleanup-shared-label")
+        let project = indent == 0 ? node.projectPrefix : nil
+        let shared = node.rowSharedAccess?.label(accountName: model.accountName)
+        return Group {
+            if project == nil && node.subtitle == nil && shared == nil {
+                titleText(underlined)
+            } else {
+                ViewThatFits(in: .horizontal) {
+                    HStack(spacing: 7) {
+                        if let project {
+                            Text(project).foregroundStyle(.secondary)
+                            Image(systemName: "chevron.right").font(.system(size: 8)).foregroundStyle(.tertiary).accessibilityHidden(true)
+                        }
+                        titleParts(underlined, shared: shared)
+                    }
+                    .lineLimit(1)
+                    VStack(alignment: .leading, spacing: 2) {
+                        if let project { Text(project).foregroundStyle(.secondary) }
+                        titleParts(underlined, shared: shared)
+                    }
+                }
             }
         }
-        .lineLimit(1)
+        .fixedSize(horizontal: false, vertical: true)
         .accessibilityElement(children: .combine)
         .help(node.help.flatMap { $0.isEmpty ? nil : $0 } ?? node.displayTitle)
+    }
+
+    private func titleText(_ underlined: Bool) -> some View {
+        Text(node.title).underline(underlined)
+            .font(.system(size: isSection ? 14 : 13, weight: node.kind == .item ? .regular : .semibold))
+    }
+
+    @ViewBuilder private func titleParts(_ underlined: Bool, shared: String?) -> some View {
+        titleText(underlined)
+        if let subtitle = node.subtitle {
+            Text(subtitle).underline(underlined).font(.caption).foregroundStyle(.secondary)
+        }
+        if let shared {
+            Text(shared).font(.caption).foregroundStyle(.secondary)
+                .accessibilityIdentifier("cleanup-shared-label")
+        }
     }
 
     private var infoButton: some View {
@@ -3934,7 +3995,6 @@ private struct CleanupNodeView: View {
                 }
             }
             .font(.system(size: 12))
-            .lineLimit(1)
         }
     }
 }
@@ -4147,6 +4207,11 @@ struct CleanupView: View {
                 CleanupProgressView(observation: model.scanProgress)
             }
             if let line = summary.provisionalLine { hint(line) }
+            if model.selectedDockerBytes >= 1_000_000 {
+                let docker = diskBytes(model.selectedDockerBytes)
+                hint(tx("\(docker) of the selection is inside Docker. The Mac may not get it back right away.",
+                        "De lo marcado, \(docker) están dentro de Docker. El Mac puede no recuperarlos enseguida."))
+            }
             if !model.message.isEmpty { hint(model.message) }
         }
         .padding(.horizontal, 4)
@@ -4154,11 +4219,12 @@ struct CleanupView: View {
 
     private func diskStatus(_ disk: DiskInfo, summary: CleanupSummary) -> some View {
         let free = diskBytes(disk.freeBytes), total = diskBytes(disk.total)
-        let after = diskBytes(min(disk.total, disk.freeBytes + summary.freed))
+        let freed = max(0, summary.freed - model.selectedDockerBytes)
+        let after = diskBytes(min(disk.total, disk.freeBytes + freed))
         return HStack(spacing: 12) {
             Canvas { context, size in
                 let occupiedWidth = size.width * (1 - disk.freeFraction)
-                let now = min(occupiedWidth, size.width * CGFloat(Double(summary.freed) / Double(max(1, disk.total))))
+                let now = min(occupiedWidth, size.width * CGFloat(Double(freed) / Double(max(1, disk.total))))
                 let used = occupiedWidth - now
                 context.fill(Path(CGRect(x: 0, y: 0, width: used, height: size.height)), with: .color(.secondary.opacity(0.65)))
                 context.fill(Path(CGRect(x: used, y: 0, width: now, height: size.height)), with: .color(.accentColor))
@@ -4167,7 +4233,7 @@ struct CleanupView: View {
             .background(.primary.opacity(0.08))
             .clipShape(Capsule())
             .accessibilityHidden(true)
-            hint(summary.freed > 0 ? tx("\(free) free → \(after) of \(total)", "\(free) libres → \(after) de \(total)")
+            hint(freed > 0 ? tx("\(free) free → \(after) of \(total)", "\(free) libres → \(after) de \(total)")
                  : tx("\(free) free of \(total)", "\(free) libres de \(total)"))
                 .monospacedDigit()
         }
@@ -4410,6 +4476,7 @@ struct CleanupConfirmationView: View {
             Text(confirmation.title).font(.headline.monospacedDigit())
             VStack(alignment: .leading, spacing: 4) {
                 Text(confirmation.deletionNotice)
+                if let notice = confirmation.recoveryNotice { Text(notice) }
                 if let notice = confirmation.lossNotice { Text(notice) }
                 if let notice = confirmation.processQuitNotice { Text(notice) }
                 if let notice = confirmation.sharedNotice { Text(notice) }

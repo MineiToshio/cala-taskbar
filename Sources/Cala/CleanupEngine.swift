@@ -117,11 +117,11 @@ struct BrowserCleanupIssue: Hashable {
     var message: String {
         switch reason {
         case .timedOut:
-            return tx("\(name) didn’t quit in time. Its cache wasn’t cleaned.", "\(name) no se cerró a tiempo; no se limpió")
+            return tx("\(name) didn’t quit in time. Its cache wasn’t cleaned.", "\(name) no se cerró a tiempo y su caché no se limpió.")
         case .opened:
-            return tx("\(name) opened. Its cache wasn’t cleaned.", "\(name) se abrió; no se limpió")
+            return tx("\(name) opened. Its cache wasn’t cleaned.", "\(name) se abrió y su caché no se limpió.")
         case .quitFailed:
-            return tx("\(name) didn’t quit. Its cache wasn’t cleaned.", "\(name) no se cerró; no se limpió")
+            return tx("\(name) didn’t quit. Its cache wasn’t cleaned.", "\(name) no se cerró y su caché no se limpió.")
         }
     }
 
@@ -636,7 +636,7 @@ final class CleanupEngine {
                 // Codex conversations are checked again one by one right before each delete:
                 // an open conversation is kept there, and the others are still deleted.
                 if !current.isEmpty, !canClose, row.conversationItems == nil {
-                    return skipped(row.title + ": " + CleanupUse.inUse(by: current), .closeApps)
+                    return skipped(row.title + ": " + CleanupUse.inUse(by: current), .free(current))
                 }
                 if !current.isEmpty, canClose {
                     if context.browserIsRunning?() == true { return browserSkipped(.opened) }

@@ -283,7 +283,7 @@ struct CleanupDeletionBreakdown: Equatable {
         }
         if retained.bytes > 0 || retained.incomplete {
             let more = diskBytes(grown)
-            lines.append(.init(title: tx("Kept", "Conservado"), size: estimate(retained, rightUnits[1]),
+            lines.append(.init(title: tx("Not deleted", "Sin borrar"), size: estimate(retained, rightUnits[1]),
                                note: grown >= unit ? tx("It grew \(more) after the scan.", "Creció \(more) después del análisis.") : nil,
                                shown: rightUnits[1] * unit))
         }
@@ -305,10 +305,10 @@ struct CleanupDeletionBreakdown: Equatable {
         }
         for (index, (cause, _)) in extra.enumerated() where leftUnits[2 + index] > 0 {
             let shown = leftUnits[2 + index] * unit
-            lines.append(.init(title: tx("Recovered on top", "Recuperado de más"), size: diskBytes(shown),
+            lines.append(.init(title: tx("Extra space recovered", "Recuperado de más"), size: diskBytes(shown),
                                note: cause == .backup
                                    ? tx("The backup took less space than expected.", "La copia ocupó menos de lo previsto.")
-                                   : tx("There was more than the scan measured.", "Había más de lo que midió el análisis."), shown: -shown))
+                                   : tx("More space came back than the scan measured.", "Se recuperó más espacio del que midió el análisis."), shown: -shown))
         }
         return lines
     }
@@ -475,6 +475,28 @@ final class CleanupDeletionRun: @unchecked Sendable {
         var cancellationRequested = false
         var completion: Completion?
         var count: Int { deleted + partial + notExecuted + kept + failed }
+        /// Items that Cala tried to delete and could not finish. Those it kept on purpose or did not run are not failures.
+        var unfinished: Int {
+            failed + states.values.filter { if case let .partial(partial) = $0 { return !partial.keptFolders.isEmpty } else { return false } }.count
+        }
+
+        /// How many items ended in each way, leaving out the ways nothing ended in.
+        var counts: String {
+            [(deleted, tx("Deleted", "Borrados")), (partial, tx("Partly deleted", "Borrados en parte")), (kept, tx("Kept", "Conservados")),
+             (failed, tx("Failed", "Fallidos")), (pending + notExecuted, tx("Not run", "Sin ejecutar"))]
+                .filter { $0.0 > 0 }.map { "\($0.1): \($0.0)" }.joined(separator: " · ")
+        }
+
+        /// What the current item has lost so far.
+        func deletionText(_ files: Files) -> String {
+            let locale = appLanguage.map { Locale(identifier: $0) } ?? .current
+            let gone = files.deleted.formatted(.number.locale(locale)), total = files.total.formatted(.number.locale(locale))
+            let text = tx("\(gone) of \(total) files deleted", "\(gone) de \(total) archivos borrados")
+            guard currentBytes > 0 else { return text }
+            let bytes = diskBytes(currentBytes)
+            return text + " · " + (currentTotal > 0 ? tx("\(bytes) of \(diskBytes(currentTotal))", "\(bytes) de \(diskBytes(currentTotal))") : bytes)
+        }
+
         var pending: Int { items.count - count - (current == nil ? 0 : 1) }
 
         func state(for item: Item) -> State { states[item.id] ?? .pending }
@@ -506,7 +528,7 @@ final class CleanupDeletionRun: @unchecked Sendable {
             let state = state(for: item), rest = remainingEstimate(for: item)
             let size = CleanupDeletionBreakdown.Estimate(bytes: rest ?? 0, incomplete: rest == nil).text
             switch state {
-            case .pending: return completion == nil ? tx("Pending", "Pendiente") : tx("Not run", "No se ejecutó")
+            case .pending: return completion == nil ? tx("Pending", "Pendiente") : tx("Not run", "Sin ejecutar")
             case .running: return tx("In progress", "En curso")
             case let .deleted(bytes):
                 if unknownBytes.contains(item.id) {
@@ -956,15 +978,9 @@ struct CleanupDeletionView: View {
                 Text(progress.cancellationRequested && progress.pending > 0
                      ? tx("Cleanup canceled", "Limpieza cancelada") : completion.result.title)
                     .font(.title2.weight(.semibold))
-                Text(tx("Deleted: \(progress.deleted) · Kept: \(progress.kept) · Failed: \(progress.failed) · Pending: \(progress.pending)",
-                        "Borrados: \(progress.deleted) · Conservados: \(progress.kept) · Fallidos: \(progress.failed) · Pendientes: \(progress.pending)"))
+                Text(progress.counts)
                     .font(.callout.monospacedDigit())
-                if progress.partial > 0 {
-                    Text(tx("Partly deleted: \(progress.partial)", "Borrados en parte: \(progress.partial)")).font(.caption)
-                }
-                if progress.notExecuted > 0 {
-                    Text(tx("Not run: \(progress.notExecuted)", "No se ejecutaron: \(progress.notExecuted)")).font(.caption)
-                }
+                    .fixedSize(horizontal: false, vertical: true)
             } else {
                 Text(progress.isMeasuring ? tx("Working out the result…", "Calculando el resultado…")
                      : tx("Freeing up space…", "Liberando espacio…")).font(.headline)
@@ -979,8 +995,7 @@ struct CleanupDeletionView: View {
                     } else if let message = progress.waitingMessage {
                         Text(message).font(.caption)
                     } else if let files, files.total > 0 {
-                        Text(tx("\(files.deleted) of \(files.total) files deleted",
-                                "\(files.deleted) de \(files.total) archivos borrados"))
+                        Text(progress.deletionText(files))
                             .font(.caption.monospacedDigit())
                     }
                 }
@@ -998,6 +1013,7 @@ struct CleanupDeletionView: View {
                             Text(line.size).gridColumnAlignment(.trailing)
                             Text(line.note ?? "").font(.caption).foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
+                                .frame(maxWidth: .infinity, alignment: .leading)
                         }
                     }
                 }
@@ -1005,37 +1021,43 @@ struct CleanupDeletionView: View {
             } else {
                 metrics(progress)
             }
-            ScrollView {
-                LazyVStack(alignment: .leading, spacing: 10) {
-                    if let warnings = progress.completion?.result.integrityWarnings {
-                        ForEach(warnings.indices, id: \.self) { index in
-                            Label(warnings[index], systemImage: "exclamationmark.triangle.fill")
-                                .font(.callout.weight(.medium)).foregroundStyle(.orange)
-                        }
-                    }
-                    ForEach(progress.completion == nil ? progress.items : progress.reportOrder) { item in
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text(item.name).font(.callout.weight(.medium))
-                            Text(progress.text(for: item))
-                                .font(.caption.monospacedDigit())
-                                .foregroundStyle(.secondary)
-                            if let next = progress.nextStep(for: item) { Text(next).font(.caption) }
-                        }
-                        .accessibilityElement(children: .combine)
-                    }
-                    if let notes = progress.completion?.result.notes, !notes.isEmpty {
-                        DisclosureGroup(tx("Cleanup details", "Detalles de la limpieza")) {
-                            VStack(alignment: .leading, spacing: 5) {
-                                ForEach(notes.indices, id: \.self) { index in
-                                    Text(notes[index]).font(.caption).foregroundStyle(.secondary)
-                                }
+            ScrollViewReader { list in
+                ScrollView {
+                    LazyVStack(alignment: .leading, spacing: 10) {
+                        if let warnings = progress.completion?.result.integrityWarnings {
+                            ForEach(warnings.indices, id: \.self) { index in
+                                Label(warnings[index], systemImage: "exclamationmark.triangle.fill")
+                                    .font(.callout.weight(.medium)).foregroundStyle(.orange)
                             }
-                        }.font(.callout)
+                        }
+                        ForEach(progress.completion == nil ? progress.items : progress.reportOrder) { item in
+                            VStack(alignment: .leading, spacing: 3) {
+                                Text(item.name).font(.callout.weight(.medium))
+                                Text(progress.text(for: item))
+                                    .font(.caption.monospacedDigit())
+                                    .foregroundStyle(.secondary)
+                                if let next = progress.nextStep(for: item) { Text(next).font(.caption) }
+                            }
+                            .accessibilityElement(children: .combine)
+                        }
+                        if let notes = progress.completion?.result.notes, !notes.isEmpty {
+                            DisclosureGroup(tx("Cleanup details", "Detalles de la limpieza")) {
+                                VStack(alignment: .leading, spacing: 5) {
+                                    ForEach(notes.indices, id: \.self) { index in
+                                        Text(notes[index]).font(.caption).foregroundStyle(.secondary)
+                                    }
+                                }
+                            }.font(.callout)
+                        }
                     }
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .frame(maxHeight: 220)
+                .onAppear { follow(progress, in: list) }
+                // The item being deleted stays in view. The result starts at its first line.
+                .onChange(of: progress.current?.id) { follow(progress, in: list) }
+                .onChange(of: progress.completion == nil) { follow(progress, in: list) }
             }
-            .frame(maxHeight: 220)
             HStack {
                 if progress.completion == nil, progress.cancellationRequested, !progress.isMeasuring {
                     Text(tx("Stopping after the current item finishes…", "Se detendrá cuando termine el elemento actual…"))
@@ -1055,6 +1077,14 @@ struct CleanupDeletionView: View {
         .padding(22)
         .frame(width: 560)
         .interactiveDismissDisabled(progress.completion == nil)
+    }
+
+    private func follow(_ progress: CleanupDeletionRun.Snapshot, in list: ScrollViewProxy) {
+        if progress.completion != nil {
+            if let first = progress.reportOrder.first { list.scrollTo(first.id, anchor: .top) }
+        } else if let current = progress.current {
+            list.scrollTo(current.id, anchor: .center)
+        }
     }
 
     private func metrics(_ progress: CleanupDeletionRun.Snapshot) -> some View {

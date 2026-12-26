@@ -169,8 +169,8 @@ struct ToolCacheSource: CleanupSource {
     }
 
     static var sharedStore: String {
-        tx("This shared cache cannot be pruned safely. Its files were kept.",
-           "Se conservaron los archivos porque esta caché es compartida.")
+        tx("Your projects share these files, so Cala can’t delete them safely.",
+           "Tus proyectos comparten estos archivos, así que Cala no puede borrarlos sin riesgo.")
     }
 
     private enum Tool: CaseIterable {
