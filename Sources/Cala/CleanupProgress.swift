@@ -189,6 +189,9 @@ struct CleanupDeletionBreakdown: Equatable {
     /// Deleted inside Docker, whose virtual machine returns the space on its own schedule.
     var later: Int64 = 0
 
+    /// Deleted names whose files are still on disk under another name.
+    var sharedElsewhere: Int64 = 0
+
     /// Promised but neither recovered nor kept. Negative when more came back than promised.
     var difference: Int64 {
         guard !selected.incomplete, !retained.incomplete, !pending.incomplete else { return 0 }
@@ -246,7 +249,9 @@ struct CleanupDeletionBreakdown: Equatable {
         }
         if shown.shownDifference > 0 {
             lines.append(.init(title: tx("Not recovered", "Sin recuperar"), size: diskBytes(shown.shownDifference),
-                               note: tx("Those files changed after the scan, or share their space with files that stay.",
+                               note: sharedElsewhere >= difference
+                                   ? tx("Other files that stay still use that space.", "Otros archivos que se quedan siguen usando ese espacio.")
+                                   : tx("Those files changed after the scan, or share their space with files that stay.",
                                         "Esos archivos cambiaron después del análisis o comparten su espacio con otros que se quedan.")))
         } else if shown.shownDifference < 0 {
             lines.append(.init(title: tx("Recovered on top", "Recuperado de más"), size: diskBytes(-shown.shownDifference),
@@ -357,6 +362,8 @@ final class CleanupDeletionRun: @unchecked Sendable {
         var current: Item?
         var currentBytes: Int64 = 0
         var currentTotal: Int64 = 0
+        /// An app that is still quitting, and for how many seconds Cala has waited.
+        var waiting: (name: String, seconds: Int)?
         var deleted = 0
         var partial = 0
         var notExecuted = 0
@@ -425,10 +432,15 @@ final class CleanupDeletionRun: @unchecked Sendable {
             var totals = CleanupDeletionBreakdown(selected: selectedEstimate, deleted: freed)
             for item in items {
                 switch state(for: item) {
-                case .kept, .failed, .partial, .notExecuted: totals.retained.add(remainingEstimate(for: item))
+                case .kept, .failed, .partial, .notExecuted:
+                    totals.retained.add(remainingEstimate(for: item))
+                    if item.recoversLater { totals.later = CleanupDeletionBreakdown.Estimate.sum(totals.later, deletedBytes[item.id] ?? 0) }
                 case .pending, .running: totals.pending.add(remainingEstimate(for: item))
                 case .deleted:
-                    if item.recoversLater { totals.later = CleanupDeletionBreakdown.Estimate.sum(totals.later, remainingEstimate(for: item) ?? 0) }
+                    guard item.recoversLater else { break }
+                    // What Docker says it freed or, when it could not say, what the scan measured.
+                    let bytes = deletedBytes[item.id] ?? 0
+                    totals.later = CleanupDeletionBreakdown.Estimate.sum(totals.later, bytes > 0 ? bytes : item.estimatedBytes ?? 0)
                 }
             }
             return totals
@@ -476,7 +488,21 @@ final class CleanupDeletionRun: @unchecked Sendable {
         }
     }
 
-    /// Only call between items. The cancellation flag never reaches the deletion routines.
+    /// True once the owner cancels, until the current item starts losing files. From then on it is finished, so
+    /// canceling never leaves an item half deleted.
+    func shouldStopPreparing() -> Bool {
+        lock.withLock { latest.cancellationRequested && active?.phases.contains { $0.0 == .deleting } != true }
+    }
+
+    func reportWaiting(_ name: String, _ elapsed: TimeInterval) {
+        lock.withLock {
+            guard active != nil, latest.completion == nil else { return }
+            latest.waiting = (name, Int(elapsed))
+            revision += 1
+        }
+    }
+
+    /// Only call between items.
     func begin(_ item: Item) -> Bool {
         lock.withLock {
             guard !latest.cancellationRequested, latest.completion == nil, active == nil,
@@ -499,6 +525,7 @@ final class CleanupDeletionRun: @unchecked Sendable {
             active = nil
             latest.states[item.id] = nil
             latest.current = nil
+            latest.waiting = nil
             latest.currentBytes = 0
             latest.currentTotal = 0
             revision += 1
@@ -520,6 +547,7 @@ final class CleanupDeletionRun: @unchecked Sendable {
             case let .phase(phase):
                 guard let current = active, current.phase != phase else { return }
                 active?.phases.append((phase, clock() - current.started))
+                latest.waiting = nil
             case let .filesDeleted(deleted, total):
                 active?.files = Files(deleted: deleted, total: total)
             case let .bytesDeleted(bytes, total):
@@ -573,9 +601,11 @@ final class CleanupDeletionRun: @unchecked Sendable {
             }
             latest.states[active.item.id] = state
             latest.deletedBytes[active.item.id] = bytes
-            latest.freed = CleanupDeletionBreakdown.Estimate.sum(latest.freed, bytes)
+            // Docker's space stays inside its virtual disk for now.
+            if !active.item.recoversLater { latest.freed = CleanupDeletionBreakdown.Estimate.sum(latest.freed, bytes) }
             if !deleted { latest.nextSteps[active.item.id] = nextStep }
             latest.current = nil
+            latest.waiting = nil
             latest.currentBytes = 0
             latest.currentTotal = 0
             self.active = nil
@@ -716,7 +746,11 @@ struct CleanupDeletionView: View {
                     Text(current.name).font(.subheadline.weight(.semibold)).lineLimit(2)
                     Text(phase.title(item: min(progress.count + 1, progress.items.count), of: progress.items.count))
                         .font(.callout.monospacedDigit())
-                    if let files, files.total > 0 {
+                    if let waiting = progress.waiting {
+                        Text(tx("Waiting for \(waiting.name) to quit · \(waiting.seconds) s",
+                                "Esperando a que se cierre \(waiting.name) · \(waiting.seconds) s"))
+                            .font(.caption.monospacedDigit())
+                    } else if let files, files.total > 0 {
                         Text(tx("\(files.deleted) of \(files.total) files deleted",
                                 "\(files.deleted) de \(files.total) archivos borrados"))
                             .font(.caption.monospacedDigit())
@@ -754,7 +788,7 @@ struct CleanupDeletionView: View {
                     ForEach(progress.completion == nil ? progress.items : progress.reportOrder) { item in
                         VStack(alignment: .leading, spacing: 3) {
                             Text(item.name).font(.callout.weight(.medium))
-                            Text(stateText(progress.state(for: item), remaining: progress.remainingEstimate(for: item)))
+                            Text(stateText(progress.state(for: item), of: item, remaining: progress.remainingEstimate(for: item)))
                                 .font(.caption.monospacedDigit())
                                 .foregroundStyle(.secondary)
                             if let next = progress.nextStep(for: item) { Text(next).font(.caption) }
@@ -806,12 +840,13 @@ struct CleanupDeletionView: View {
         .font(.callout.monospacedDigit())
     }
 
-    private func stateText(_ state: CleanupDeletionRun.State, remaining: Int64?) -> String {
+    private func stateText(_ state: CleanupDeletionRun.State, of item: CleanupDeletionRun.Item, remaining: Int64?) -> String {
         switch state {
         case .pending: return tx("Pending", "Pendiente")
         case .running: return tx("In progress", "En curso")
         case let .deleted(bytes):
             let size = diskBytes(bytes)
+            if item.recoversLater { return tx("Deleted · \(size) freed inside Docker", "Borrado · \(size) liberados dentro de Docker") }
             return tx("Deleted · \(size) freed", "Borrado · \(size) liberados")
         case let .partial(partial):
             return tx("Partly deleted: \(partial.detail)", "Borrado en parte: \(partial.detail)")

@@ -80,6 +80,47 @@ final class CleanupDeletionProgressTests: XCTestCase {
         XCTAssertEqual(snapshot.pending, 1)
     }
 
+    func testCancelStopsTheChecksButNeverAnItemThatIsLosingFiles() {
+        let run = CleanupDeletionRun(items: [first, second], logger: { _ in })
+        XCTAssertTrue(run.begin(first))
+        XCTAssertFalse(run.shouldStopPreparing())
+        run.report(.phase(.deleting))
+        run.requestCancel()
+        XCTAssertFalse(run.shouldStopPreparing())
+        run.report(.phase(.verifying))
+        XCTAssertFalse(run.shouldStopPreparing())
+        run.finish(deleted: true, bytes: 1, reason: nil)
+        XCTAssertTrue(run.shouldStopPreparing())
+
+        let waiting = CleanupDeletionRun(items: [first], logger: { _ in })
+        XCTAssertTrue(waiting.begin(first))
+        waiting.reportWaiting("Chrome", 12.7)
+        XCTAssertEqual(waiting.snapshot().waiting?.name, "Chrome")
+        XCTAssertEqual(waiting.snapshot().waiting?.seconds, 12)
+        waiting.requestCancel()
+        XCTAssertTrue(waiting.shouldStopPreparing())
+        waiting.abandon()
+        XCTAssertNil(waiting.snapshot().waiting)
+        XCTAssertEqual(waiting.snapshot().state(for: first), .pending)
+    }
+
+    func testDockerSpaceIsShownApartFromWhatTheMacRecovered() {
+        var docker = CleanupDeletionRun.Item(id: "docker", name: "Docker", path: nil, estimatedBytes: 5_000)
+        docker.recoversLater = true
+        let cache = CleanupDeletionRun.Item(id: "cache", name: "cache", path: nil, estimatedBytes: 1_000)
+        // Docker measured less than its images claimed, because they share layers.
+        for (measured, later, difference) in [(Int64(3_000), Int64(3_000), Int64(2_000)), (0, 5_000, 0)] {
+            let run = CleanupDeletionRun(items: [docker, cache], logger: { _ in })
+            XCTAssertTrue(run.begin(docker))
+            run.finish(deleted: true, bytes: measured, reason: nil)
+            XCTAssertTrue(run.begin(cache))
+            run.finish(deleted: true, bytes: 1_000, reason: nil)
+            let snapshot = run.snapshot()
+            XCTAssertEqual(snapshot.freed, 1_000)
+            XCTAssertEqual([snapshot.breakdown.deleted, snapshot.breakdown.later, snapshot.breakdown.difference], [1_000, later, difference])
+        }
+    }
+
     func testThrottleDeliversLatestStateAndFinalUpdate() {
         let run = CleanupDeletionRun(items: [first], logger: { _ in })
         XCTAssertTrue(run.begin(first))

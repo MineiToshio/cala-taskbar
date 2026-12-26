@@ -119,6 +119,7 @@ struct WorktreeRow: Identifiable, Equatable {
     }
 
     var warning: String? {
+        if let obstacle = node.deletionObstacle { return obstacle.text }
         let use = processOwner?.label ?? (isInUse ? tx("In use now", "En uso ahora") : nil)
         if let lockWarning { return [lockWarning, use].compactMap { $0 }.joined(separator: " · ") }
         if let use { return use }
@@ -171,8 +172,8 @@ struct WorktreeRow: Identifiable, Equatable {
     var deletionObstacle: WorktreeObstacle? {
         if let uid = node.foreignFilesOwner { return .foreignFiles(uid) }
         if let statusBlock { return .status(statusBlock) }
+        if let reason = scanObstacle ?? node.deletionObstacle?.text { return .scan(reason) }
         if !canDelete { return .unsupportedLocation }
-        if let scanObstacle { return .scan(scanObstacle) }
         if let owner = node.otherOwner { return .otherOwner(owner) }
         if !node.ownershipVerified && node.identity != nil && !checkingState { return .ownerUnknown }
         if usageUnknown { return .useUnknown }
@@ -204,7 +205,8 @@ struct WorktreeRow: Identifiable, Equatable {
         guard inventoryIssue == nil else { return nil }
         var checked = pinInventory(isCancelled: isCancelled, entryOwner: entryOwner)
         if let uid = checked.node.foreignFilesOwner { onForeignOwner?(uid) }
-        guard let pin = checked.node.pinnedInventory, checked.node.adminInventory == node.adminInventory else { return nil }
+        guard let pin = checked.node.pinnedInventory,
+              WorktreeCleanupCore.sameRegistration(checked.node.adminInventory, node.adminInventory) else { return nil }
         checked.deleteBytes = pin.allocatedBytes
         return checked
     }
@@ -841,7 +843,7 @@ enum CleanupItem {
         case let (.worktree(a), .worktree(b)):
             return a.repoRoot == b.repoRoot && a.node.identity == b.node.identity
                 && a.node.head == b.node.head && a.node.adminPath == b.node.adminPath
-                && a.node.adminInventory == b.node.adminInventory && a.node.pinnedInventory == b.node.pinnedInventory
+                && WorktreeCleanupCore.sameRegistration(a.node.adminInventory, b.node.adminInventory) && a.node.pinnedInventory == b.node.pinnedInventory
                 && a.node.lockIdentity == b.node.lockIdentity && a.warning == b.warning
                 && !a.usageUnknown && !b.usageUnknown
         default:
@@ -2431,7 +2433,7 @@ final class CleanupModel: ObservableObject {
                                 row.scanObstacle = tx("It is in a folder Cala never deletes from.", "Está en una carpeta de la que Cala nunca borra.")
                             }
                             guard row.canDelete, ctx.sameVolumeAsHome(row.id) else {
-                                let reason = row.verificationReason ?? tx("Contains another worktree or is outside local storage.",
+                                let reason = row.node.deletionObstacle?.text ?? row.verificationReason ?? tx("Contains another worktree or is outside local storage.",
                                                                          "Contiene otro worktree o está fuera del almacenamiento local.")
                                 lock.withLock { problems.append(.init(repoRoot: row.id, message: reason)) }
                                 continue
@@ -2844,6 +2846,9 @@ final class CleanupModel: ObservableObject {
     func performRemoval(
         freeBytes: @escaping () -> Int64? = CleanupModel.availableBytes,
         runWorktrees: ((WorktreePlan) -> WorktreeRemoval.Outcome)? = nil,
+        makeBrowserSession: @escaping (Set<String>) -> CleanupBrowserSession = {
+            .init(approved: $0, controller: WorkspaceBrowserController())
+        },
         rechecked: (() -> Void)? = nil,
         finished: (() -> Void)? = nil
     ) {
@@ -2916,6 +2921,8 @@ final class CleanupModel: ObservableObject {
         // The owner is watching this: a lower priority made it several times slower.
         DispatchQueue.global(qos: .userInitiated).async {
             let isCancelled = { run.snapshot().cancellationRequested }
+            // One count for the whole run: the names of a file can be in a worktree, a cache and a conversation.
+            let ledger = CleanupFS.RemovalLedger()
             let space = CleanupRecoveredSpace(known: measured)
             let before = freeBytes()
             history.recordFreeSpace(before: before, after: nil)
@@ -2948,9 +2955,11 @@ final class CleanupModel: ObservableObject {
                     outcome = runWorktrees(single)
                 } else {
                     let capture = removal.context?.liveUsage ?? { WorktreeProcessUsage.capture() }
-                    outcome = WorktreeRemoval.runLive(single, captureUsage: capture, allowTermination: removal.allowTermination,
-                        recoveryLog: WorktreeRemoval.trashLogURL, progress: run.report,
-                        home: removal.context?.home ?? FileManager.default.homeDirectoryForCurrentUser.path, entryOwner: entryOwner)
+                    outcome = CleanupFS.ledger.withValue(ledger) {
+                        WorktreeRemoval.runLive(single, captureUsage: capture, allowTermination: removal.allowTermination,
+                            recoveryLog: WorktreeRemoval.trashLogURL, progress: run.report,
+                            home: removal.context?.home ?? FileManager.default.homeDirectoryForCurrentUser.path, entryOwner: entryOwner)
+                    }
                 }
                 let deleted = outcome.removed.contains(row.id), problem = outcome.reasons[row.id] ?? outcome.problems.first
                 let bytes = space.recovered(recorded: outcome.deletedBytes[row.id] ?? 0, done: deleted, before: start)
@@ -2967,33 +2976,41 @@ final class CleanupModel: ObservableObject {
             if !plan.empty.isEmpty, !isCancelled() {
                 var rest = plan
                 rest.deletions = []
-                notes += WorktreeRemoval.runLive(rest, captureUsage: removal.context?.liveUsage ?? { WorktreeProcessUsage.capture() },
-                    allowTermination: removal.allowTermination, recoveryLog: WorktreeRemoval.trashLogURL).problems
+                notes += CleanupFS.ledger.withValue(ledger) {
+                    WorktreeRemoval.runLive(rest, captureUsage: removal.context?.liveUsage ?? { WorktreeProcessUsage.capture() },
+                        allowTermination: removal.allowTermination, recoveryLog: WorktreeRemoval.trashLogURL).problems
+                }
             }
             var executions: [CleanupEngine.Execution] = []
             var discovery: (previous: UUID, current: UUID)?
             if var context = removal.context, !offers.isEmpty {
                 context.now = Date()
                 context.allowProcessTermination = removal.allowTermination
-                context.isCancelled = { false }
-                let session = CleanupBrowserSession(approved: removal.approvedBrowserIDs, controller: WorkspaceBrowserController())
+                // Stops the checks and the waits. An item that is already being deleted is finished.
+                context.isCancelled = run.shouldStopPreparing
+                let session = makeBrowserSession(removal.approvedBrowserIDs)
+                session.stopWaiting = isCancelled
+                session.onWaiting = run.reportWaiting
                 var start: CleanupRecoveredSpace.Before?
                 // Wait for a canceled offer scan to leave the engine before rotating approvals.
                 self.offerScanQueue.sync {
-                    executions = engine.performMeasured(offers, context, browsers: session,
+                    // Bound here, on the queue that deletes: a task-local value does not follow a queue hop.
+                    executions = CleanupFS.ledger.withValue(ledger) { engine.performMeasured(offers, context, browsers: session,
                         shouldStart: { row in
                             guard run.begin(offerItem(row)) else { return false }
                             start = space.before(spaceRoots(row))
                             return true
                         }, progress: run.report, didPostpone: { _ in run.abandon() }, didFinish: { execution in
                             let result = execution.result
+                            // Canceled while it was being checked or waited for: nothing was deleted, so it was not run.
+                            if !result.done, (result.freedBytes ?? 0) == 0, run.shouldStopPreparing() { return run.abandon() }
                             run.finish(deleted: result.done,
                                        bytes: space.recovered(recorded: result.freedBytes, done: result.done, before: start),
                                        reason: execution.browserIssue?.message ?? result.problems.first,
                                        kept: execution.browserIssue != nil || result.deletionWasBlocked ? true : nil,
                                        partial: result.partialDeletion,
                                        nextStep: execution.browserIssue?.nextStep ?? result.nextStep)
-                        }, didChangeDiscovery: { discovery = ($0, $1) })
+                        }, didChangeDiscovery: { discovery = ($0, $1) }) }
                 }
             }
             let stopped = run.snapshot()
@@ -3010,8 +3027,10 @@ final class CleanupModel: ObservableObject {
                 .reduce(0) { $0 + max(0, $1.result.skippedItems ?? 1) }
             notes += executions.filter { !$0.result.done }.flatMap { $0.result.problems } + executions.flatMap(\.result.warnings)
             let final = run.snapshot()
+            var breakdown = final.breakdown
+            breakdown.sharedElsewhere = ledger.totals.sharedElsewhere
             let result = CleanupResult(freed: final.freed, browserIssues: browsers, skipped: skipped,
-                                       cleanupNotes: notes, integrityWarnings: integrityWarnings, breakdown: final.breakdown)
+                                       cleanupNotes: notes, integrityWarnings: integrityWarnings, breakdown: breakdown)
             run.complete(.init(result: result, removedWorktrees: removed, processedOfferIDs: executions.map(\.result.rowID),
                                diskChange: before.flatMap { start in after.map { $0 - start } }, discovery: discovery))
         }

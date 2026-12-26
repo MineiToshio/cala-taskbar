@@ -215,6 +215,8 @@ final class CleanupRemovalRefreshTests: XCTestCase {
         var stop: (() -> Void)?
         let source = Source(id: .xcode, action: { row, context in
             XCTAssertEqual(row.id, deleted.id)
+            // Once files are being deleted, canceling lets the item finish.
+            context.deletionProgress?(.phase(.deleting))
             stop?()
             XCTAssertFalse(context.isCancelled())
             return .init(rowID: row.id, done: true, freedBytes: 4096)

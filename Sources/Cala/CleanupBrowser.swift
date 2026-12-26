@@ -161,16 +161,22 @@ final class CleanupBrowserSession: BrowserCleanupHandling {
     private let controller: BrowserAppController
     private let approved: Set<String>
     private let timeout: TimeInterval
+    private let clock: () -> TimeInterval
+    private let sleep: (TimeInterval) -> Void
     private var states: [String: State] = [:]
     /// Called about once per second on the cleanup worker, with the browser that is still closing.
     var onWaiting: ((_ name: String, _ elapsed: TimeInterval) -> Void)?
     /// Ends the wait early, for example when the owner cancels. The browser row is then kept as `.timedOut`.
     var stopWaiting: () -> Bool = { false }
 
-    init(approved: Set<String>, controller: BrowserAppController, timeout: TimeInterval = 120) {
+    init(approved: Set<String>, controller: BrowserAppController, timeout: TimeInterval = 120,
+         clock: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         sleep: @escaping (TimeInterval) -> Void = { Thread.sleep(forTimeInterval: $0) }) {
         self.approved = approved
         self.controller = controller
         self.timeout = timeout
+        self.clock = clock
+        self.sleep = sleep
     }
 
     /// Asks every approved browser in `rows` that is open to quit, and returns without waiting.
@@ -197,7 +203,7 @@ final class CleanupBrowserSession: BrowserCleanupHandling {
     /// Gives the browsers of `rows` that did not quit in time one more bounded wait, all of them together.
     /// Returns the rows whose browser has now quit: prepare and perform those again. The rest stay `.timedOut`.
     func waitForLateQuits(_ rows: [CleanupRow], _ ctx: CleanupContext, atMost limit: TimeInterval = 60) -> [CleanupRow] {
-        let deadline = ProcessInfo.processInfo.systemUptime + limit
+        let deadline = clock() + limit
         return rows.filter { row in
             guard let key = row.requiresClosedApps.first, let state = states[key] else { return false }
             switch state {
@@ -219,7 +225,7 @@ final class CleanupBrowserSession: BrowserCleanupHandling {
         if ids.isEmpty || !ids.isSubset(of: approved) {
             state = .blocked(.opened, [])
         } else {
-            let deadline = ProcessInfo.processInfo.systemUptime + timeout
+            let deadline = clock() + timeout
             let urls = controller.requestQuit(bundleIDs: ids)
             state = urls.isEmpty ? .blocked(.quitFailed, []) : .quitting(urls, deadline: deadline)
         }
@@ -229,21 +235,21 @@ final class CleanupBrowserSession: BrowserCleanupHandling {
 
     /// Helpers can outlive the application, so its processes must be gone too. Always looks at least once.
     private func wait(for row: CleanupRow, _ key: String, _ urls: [URL], until deadline: TimeInterval, _ ctx: CleanupContext) -> Bool {
-        let began = ProcessInfo.processInfo.systemUptime
+        let began = clock()
         var told = -TimeInterval.infinity
         while true {
             if row.appBlockReason(ctx.refreshRunningApps()) == nil, !controller.hasProcesses(in: urls) {
                 states[key] = .closed(urls)   // Only now is the exit confirmed; before this it was just a quit request.
                 return true
             }
-            let now = ProcessInfo.processInfo.systemUptime
+            let now = clock()
             if now >= deadline || stopWaiting() || ctx.isCancelled() { return false }
             if now - told >= 1 {
                 told = now
                 onWaiting?(row.title, now - began)
                 ctx.deletionProgress?(.phase(.checking))
             }
-            Thread.sleep(forTimeInterval: 0.1)
+            sleep(0.1)
         }
     }
 

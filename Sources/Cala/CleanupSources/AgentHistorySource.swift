@@ -222,11 +222,13 @@ struct AgentHistorySource: CleanupSource {
         }
         // Files really gone, out of all the approved ones. Conversations that are kept never count.
         let totalFiles = approved.reduce(0) { $0 + Self.fileCount($1) }
+        let totalBytes = approved.reduce(Int64(0)) { $0 + ($1.estimate?.bytes ?? 0) }
         var filesGone = 0
         func advance(files: Int) {
             guard files > 0 else { return }
             filesGone += files
             ctx.deletionProgress?(.filesDeleted(min(filesGone, totalFiles), total: totalFiles))
+            ctx.deletionProgress?(.bytesDeleted(freed, total: totalBytes))
         }
         ctx.deletionProgress?(.filesDeleted(0, total: totalFiles))
 

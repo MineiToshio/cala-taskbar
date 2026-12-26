@@ -622,7 +622,7 @@ final class CleanupEngine {
                 checksUsePerConversation = false
             }
             if !checksUsePerConversation, let capture = context.liveUsage, !roots.isEmpty {
-                guard let snapshot = capture(), !snapshot.ownInspectionFailed else {
+                guard let snapshot = CleanupFS.UsageRetry()({ capture().flatMap { $0.ownInspectionFailed ? nil : $0 } }) else {
                     return skipped(row.title + ": " + CleanupUse.notChecked)
                 }
                 guard context.approvedSharedAccess.matches(operationRoots, usage: snapshot, home: context.home) else {
@@ -820,6 +820,8 @@ final class CleanupSelectionEstimator {
         var result: [String: (bytes: Int64, shared: Bool)] = [:]
         for (root, survey) in known where root.excluding.isEmpty && survey.complete {
             result[root.path] = (survey.reclaimable, survey.isShared)
+            // Foundation drops "/private" from these, and the rows keep the real path.
+            if ["/var/", "/tmp/", "/etc/"].contains(where: root.path.hasPrefix) { result["/private" + root.path] = result[root.path] }
         }
         return result
     }
