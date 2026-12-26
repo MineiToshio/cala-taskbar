@@ -162,6 +162,21 @@ En la ejecución final, XCTest registró 435 pruebas, con una omitida y cero fal
 
 La prueba de borrado usa 50 carpetas con 100 archivos de un byte cada una. Con Swift optimizado, Cala tardó 1,385 s frente a 0,412 s de FileManager en la primera pasada y 1,174 s frente a 0,376 s en la segunda. El coste fue de 3,36× y 3,12×. Queda pendiente el objetivo de 2×. La suite de depuración registró 1,204 s frente a 0,311 s. Cada archivo se mueve en exclusiva y se vuelve a leer antes de desvincularlo.
 
+### Lo seleccionado se borra y las cifras cuadran
+
+Estas reglas sustituyen a las anteriores cuando se contradicen.
+
+- **Lo que no se puede borrar no se puede marcar.** El análisis y el borrado preguntan a la misma función (`WorktreeCleanupCore.deletionObstacle`): clon superficial o parcial, `replace` o `grafts`, objetos compartidos, submódulos, conflictos, datos de Git desconocidos o carpeta de Git ajena. Con las filas de caché decide `CleanupRow.deletionObstacle` (por ejemplo, los almacenes compartidos de pnpm y uv). La fila se ve sin casilla, no suma y dice por qué. El borrado repite la comprobación.
+- **Solo se conserva lo que cambió.** Cada worktree se borra por separado y el que falla no detiene a los demás. En las cachés, una entrada nueva o cambiada se conserva sola. Si `git status` reescribe el índice sin cambiar su contenido (`sameRegistration`), no cuenta como cambio. Cualquier otro archivo del registro debe seguir igual.
+- **Enlaces duros.** Un archivo con varios nombres se cuenta una vez, al quitar el último (`CleanupFS.recovered`). `RemovalLedger` acompaña toda la limpieza, worktrees incluidos, y se vuelve a enlazar al cambiar de cola porque es un `TaskLocal`. Quitar un nombre cambia la fecha de cambio de los demás: si lo hizo esta limpieza no es un cambio ajeno, pero el inodo, el tamaño y las fechas de modificación y creación deben coincidir. Los clones de APFS se miden justo antes de borrar (`CleanupRecoveredSpace`).
+- **Cuentas.** Seleccionado = borrado + conservado + sin ejecutar + borrado en Docker + diferencia, y la diferencia se muestra con su motivo. «Borrado» es lo que recuperó Cala, no la variación del disco. Lo de Docker va aparte: queda libre dentro de su disco virtual y macOS puede no recuperarlo.
+- **Navegadores.** Cala les pide cerrarse antes de empezar con las cachés y conversaciones y los limpia al final. Espera hasta 120 s desde la petición y, si hace falta, 60 s más compartidos. La ventana dice a cuál espera. Nunca los fuerza y solo reabre los que cerró.
+- **Cancelar.** Detiene las comprobaciones y las esperas, y ese elemento queda sin ejecutar. Si ya se están borrando sus archivos, termina (`CleanupDeletionRun.shouldStopPreparing`).
+- **Uso ilegible.** Una lectura de procesos fallida se repite una vez por operación (`UsageRetry`). Si vuelve a fallar, se conserva el elemento. «En uso» es definitivo.
+- **Codex.** Un solo proceso `app-server` borra toda la selección y, si no lo admite, se usa `codex delete`. La lectura del índice y la de procesos sirven para las conversaciones de los 2 s siguientes. Un índice ilegible se reintenta y nunca se presenta como un cambio. Los subagentes que solo constan en su propio registro se borran con su conversación, y los que quedaron sin ella se ofrecen aparte.
+
+`CleanupEndToEndTests` recorre el borrado real con todo esto a la vez y compara las cifras con el disco.
+
 La prueba de uso incluye ahora el recorrido de regiones y compara su duración con el presupuesto de 2 s de la primera fila. La prueba de LFS espera hasta 30 s por operación con dos archivos de 100 MB. Mantiene las comprobaciones de contenido y de avisos.
 
 ## Límites que siguen vigentes
