@@ -246,8 +246,8 @@ enum CacheSourceSupport {
         }
         var context = ctx
         context.approvedEntries = row.identities
-        let verifyVersions = row.source == .toolCaches || row.source == .browsers
-        let removal = CleanupFS.emptyContentsMeasured(roots: roots, keep: keep, context: context, verifyVersions: verifyVersions,
+        // Any file edited in place since the scan is kept, also among Xcode's build files.
+        let removal = CleanupFS.emptyContentsMeasured(roots: roots, keep: keep, context: context, verifyVersions: true,
                                                       keepingChanges: true, stopBeforeRemoval: stopBeforeRemoval, verifyRoot: verifyRoot)
         problems += removal.problems
         let added = removal.leftovers.values.reduce(0) { $0 + $1.added.count }

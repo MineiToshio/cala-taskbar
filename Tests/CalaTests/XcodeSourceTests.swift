@@ -50,6 +50,24 @@ final class XcodeSourceTests: XCTestCase {
         }
     }
 
+    /// Same file, other contents: only the date or the size gives it away.
+    func testXcodeFileEditedInPlaceAfterTheScanIsKept() throws {
+        let fixture = try DeveloperCleanupFixture(), ctx = fixture.context()
+        let build = try fixture.directory(xcode + "/DerivedData/Example/Build")
+        let edited = build.appendingPathComponent("notes.txt"), output = build.appendingPathComponent("output.o")
+        for file in [edited, output] { try Data(repeating: 1, count: 8192).write(to: file) }
+        let row = try XCTUnwrap(source.discover(ctx).first)
+        let handle = try FileHandle(forWritingTo: edited)
+        try handle.seekToEnd()
+        try handle.write(contentsOf: Data("mine".utf8))
+        try handle.close()
+        let result = source.perform(row, ctx)
+        XCTAssertEqual([edited.path, output.path].map(wtExists), [true, false])
+        XCTAssertFalse(result.done)
+        XCTAssertEqual(result.problems.count, 1)
+        XCTAssertTrue(result.problems.first?.contains(tx("changed after the scan", "cambió después del análisis")) == true, "\(result.problems)")
+    }
+
     func testReplacedOrMissingFolderHasItsOwnReasonAndDoesNotStopTheRest() throws {
         let fixture = try DeveloperCleanupFixture(), ctx = fixture.context()
         let base = xcode + "/DerivedData/"
