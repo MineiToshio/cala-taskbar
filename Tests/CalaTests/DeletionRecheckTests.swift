@@ -693,7 +693,7 @@ final class DeletionRecheckTests: XCTestCase {
         model.closeWindow()
     }
 
-    func testPreparationAbortMarksEveryOtherSelectionNotExecuted() throws {
+    func testFailedPreparationKeepsOnlyThatWorktree() throws {
         let (sb, wt) = try fixture()
         try sb.write("node_modules/package/.git", "nested", in: wt)
         let blocked = try row(sb)
@@ -709,23 +709,21 @@ final class DeletionRecheckTests: XCTestCase {
         model.toggleAllSelection()
         XCTAssertEqual(model.requestRemoval()?.count, 5)
         try fm.removeItem(atPath: wt + "/node_modules/package/.git")
-        let finished = expectation(description: "batch aborted before any deletion")
-        model.performRemoval(runWorktrees: { _ in XCTFail("Aborted batch reached deletion"); return .init() },
-                             finished: { finished.fulfill() })
-        wait(for: [finished], timeout: 5)
+        let finished = expectation(description: "the others were deleted")
+        var reached: [String] = []
+        model.performRemoval(runWorktrees: { plan in
+            reached += plan.deletions.map(\.id)
+            return WorktreeRemoval.run(plan, usage: { _ in [] }, finishedOnly: true)
+        }, finished: { finished.fulfill() })
+        wait(for: [finished], timeout: 30)
         let snapshot = try XCTUnwrap(model.deletionProgress.value)
-        XCTAssertEqual(snapshot.kept, 1)
-        XCTAssertEqual(snapshot.notExecuted, 4)
-        XCTAssertEqual(snapshot.pending, 0)
-        XCTAssertEqual(model.result?.skipped, 5)
-        for sibling in siblings {
-            guard case let .notExecuted(reason)? = snapshot.states[sibling.id] else {
-                XCTFail("Expected a reason for the unexecuted selection")
-                continue
-            }
-            XCTAssertTrue(reason.contains(blocked.displayName))
-            XCTAssertTrue(wtExists(sibling.id))
-        }
+        XCTAssertEqual([snapshot.kept, snapshot.deleted, snapshot.notExecuted, snapshot.pending], [1, 4, 0, 0])
+        XCTAssertEqual(reached, siblings.map(\.id))
+        XCTAssertEqual(model.result?.skipped, 1)
+        XCTAssertTrue(wtExists(wt))
+        for sibling in siblings { XCTAssertFalse(wtExists(sibling.id)) }
+        guard case let .kept(reason)? = snapshot.states[blocked.id] else { return XCTFail("Expected a reason for the kept worktree") }
+        XCTAssertFalse(reason.isEmpty)
     }
 
     func testRecoveryIndexRejectsSymlinkAndFlatBranchFallback() throws {

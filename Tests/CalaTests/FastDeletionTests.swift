@@ -75,7 +75,7 @@ final class FastDeletionTests: XCTestCase {
         var redirected = false
         let result = WorktreeRemoval.runLive(.init(deletions: [row]), captureUsage: { snapshot }, allowTermination: true,
             recoveryLog: URL(fileURLWithPath: sb.base + "/log"), progress: { update in
-                guard case .phase(.checking) = update, !redirected else { return }
+                guard case .phase(.closing) = update, !redirected else { return }
                 do {
                     try FileManager.default.moveItem(atPath: path, toPath: sb.base + "/original")
                     try FileManager.default.createSymbolicLink(atPath: path, withDestinationPath: other)

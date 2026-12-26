@@ -320,7 +320,7 @@ final class AppCacheSourceTests: XCTestCase {
         try exerciseBrowser(open: false, openedLater: true)
     }
 
-    func testBrowserThatQuitsAfterTimeoutReopensAtEndOfCleanup() throws {
+    func testBrowserStillQuittingWaitsForTheOtherItemsAndIsThenCleaned() throws {
         let fixture = try CacheSourceFixture()
         let browser = BrowserStub()
         let running = browser.apps
@@ -338,12 +338,12 @@ final class AppCacheSourceTests: XCTestCase {
         let session = CleanupBrowserSession(approved: ["com.google.chrome"], controller: browser, timeout: 0)
         let results = engine.performMeasured(offers, ctx, browsers: session)
 
-        XCTAssertEqual(results.first?.browserIssue, .init(name: "Chrome", reason: .timedOut))
-        XCTAssertEqual(results.first?.result.done, false)
-        XCTAssertEqual(results.last?.result.done, true)
-        XCTAssertEqual(browser.requests, 1)
-        XCTAssertEqual(browser.reopened, [browser.url])
-        XCTAssertTrue(FileManager.default.fileExists(atPath: page))
+        XCTAssertEqual(results.map { $0.result.rowID.hasPrefix("browsers:") }, [false, true])
+        XCTAssertEqual(results.compactMap(\.browserIssue), [])
+        XCTAssertTrue(results.allSatisfy(\.result.done))
+        // Cala reopens the browser only if Cala asked it to quit.
+        XCTAssertEqual(browser.reopened, browser.requests == 0 ? [] : [browser.url])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: page))
     }
 
     func testHelperProcessReappearingBeforeNextProfileStopsCleanup() throws {
