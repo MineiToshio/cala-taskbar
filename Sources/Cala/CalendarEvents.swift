@@ -144,13 +144,13 @@ final class CalendarService: ObservableObject {
     private let catalogOnly: Bool
 
     init(preview: Bool = false, catalogOnly: Bool = false, permission: CalendarPermission = .notRequested,
-         calendars: [CalendarChoice] = [], events: [UpcomingEvent] = [],
+         calendars: [CalendarChoice] = [], events: [UpcomingEvent] = [], loading: Bool = false,
          workspaceNotifications: NotificationCenter = NSWorkspace.shared.notificationCenter,
          makeStore: @escaping () -> EKEventStore = { EKEventStore() }) {
         self.makeStore = makeStore
         self.workspaceNotifications = workspaceNotifications
         self.catalogOnly = catalogOnly
-        self.preview = preview; self.permission = permission; self.calendars = calendars; self.events = events
+        self.preview = preview; self.permission = permission; self.calendars = calendars; self.events = events; self.loading = loading
     }
 
     func start() {

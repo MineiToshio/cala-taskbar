@@ -37,7 +37,9 @@ struct CalendarPermissionView: View {
 struct UpcomingEventsView: View {
     @ObservedObject var agenda: CalendarService
     var days: Int
-    var maxHeight: CGFloat = 240
+    /// Fills the height it is given, the same in every state, and scrolls inside it. false: as tall as its content,
+    /// for a panel that scrolls as a whole.
+    var scrolls: Bool
     var allow: () -> Void
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -46,38 +48,45 @@ struct UpcomingEventsView: View {
                 Spacer()
                 Text(calendarText("Next \(days) \(days == 1 ? "day" : "days")", days == 1 ? "Próximo día" : "Próximos \(days) días")).font(.system(size: 10)).flyoutSecondary()
             }
-            if agenda.loading && agenda.permission == .notRequested {
-                Text(calendarText("Loading events…", "Cargando eventos…"))
-                    .font(.system(size: 12)).flyoutSecondary().padding(.vertical, 12)
-            } else if agenda.permission != .granted {
-                CalendarPermissionView(agenda: agenda, allow: allow)
-            } else {
-                TimelineView(.periodic(from: .now, by: 60)) { context in
-                    let end = Calendar.current.date(byAdding: .day, value: days, to: context.date)!
-                    let events = CalendarLogic.visible(agenda.events, now: context.date, until: end)
-                    let groups = CalendarLogic.groups(events, now: context.date)
-                    if events.isEmpty {
-                        Text(agenda.loading ? calendarText("Loading events…", "Cargando eventos…") : calendarText("No upcoming events", "No hay próximos eventos"))
-                            .font(.system(size: 12)).flyoutSecondary().padding(.vertical, 12)
-                    } else {
-                        ScrollView {
-                            LazyVStack(alignment: .leading, spacing: 6) {
-                                ForEach(groups, id: \.day) { group in
-                                    Text(dayTitle(group.day, now: context.date)).font(.system(size: 10, weight: .semibold))
-                                        .flyoutSecondary().padding(.top, 4)
-                                    ForEach(group.events) { event in
-                                        CalendarEventRow(event: event, now: context.date,
-                                                         next: event.id == CalendarLogic.nextID(events, now: context.date))
-                                    }
+            content.frame(maxWidth: .infinity, maxHeight: scrolls ? .infinity : nil, alignment: .topLeading)
+        }
+        .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { _ in agenda.refresh() }
+    }
+    @ViewBuilder private var content: some View {
+        if agenda.loading && agenda.permission == .notRequested {
+            Text(calendarText("Loading events…", "Cargando eventos…"))
+                .font(.system(size: 12)).flyoutSecondary().padding(.vertical, 12)
+        } else if agenda.permission != .granted {
+            scrollable {
+                CalendarPermissionView(agenda: agenda, allow: allow).frame(maxWidth: .infinity, alignment: .leading)
+            }
+        } else {
+            TimelineView(.periodic(from: .now, by: 60)) { context in
+                let end = Calendar.current.date(byAdding: .day, value: days, to: context.date)!
+                let events = CalendarLogic.visible(agenda.events, now: context.date, until: end)
+                let groups = CalendarLogic.groups(events, now: context.date)
+                if events.isEmpty {
+                    Text(agenda.loading ? calendarText("Loading events…", "Cargando eventos…") : calendarText("No upcoming events", "No hay próximos eventos"))
+                        .font(.system(size: 12)).flyoutSecondary().padding(.vertical, 12)
+                } else {
+                    scrollable {
+                        LazyVStack(alignment: .leading, spacing: 6) {
+                            ForEach(groups, id: \.day) { group in
+                                Text(dayTitle(group.day, now: context.date)).font(.system(size: 10, weight: .semibold))
+                                    .flyoutSecondary().padding(.top, 4)
+                                ForEach(group.events) { event in
+                                    CalendarEventRow(event: event, now: context.date,
+                                                     next: event.id == CalendarLogic.nextID(events, now: context.date))
                                 }
-                            }.padding(.trailing, 2)
-                        }
-                        .frame(height: min(maxHeight, CGFloat(events.count * 68 + groups.count * 24)))
+                            }
+                        }.padding(.trailing, 2)
                     }
                 }
             }
         }
-        .onReceive(Timer.publish(every: 60, on: .main, in: .common).autoconnect()) { _ in agenda.refresh() }
+    }
+    @ViewBuilder private func scrollable<Content: View>(@ViewBuilder _ content: () -> Content) -> some View {
+        if scrolls { MoreBelowScrollView(content: content) } else { content() }
     }
     private func dayTitle(_ day: Date, now: Date) -> String {
         let calendar = Calendar.current
@@ -95,6 +104,96 @@ struct UpcomingEventsView: View {
         }
         formatter.setLocalizedDateFormatFromTemplate("EEEE MMM d")
         return formatter.string(from: day)
+    }
+}
+
+/// A scroll view that fills the height it is given, fades its last lines and says so while something is below them.
+/// macOS hides scroll bars until you scroll.
+struct MoreBelowScrollView<Content: View>: View {
+    @ViewBuilder var content: Content
+    var body: some View {
+        GeometryReader { MoreBelow(height: $0.size.height, content: content) }
+    }
+}
+
+private struct MoreBelow<Content: View>: View {
+    @Environment(\.colorScheme) private var scheme
+    let height: CGFloat
+    let content: Content
+    @State private var more = false
+    var body: some View {
+        ScrollView {
+            content.onGeometryChange(for: Bool.self, of: { [height] in $0.frame(in: .named("agenda")).maxY > height + 4 }) {
+                more = $0
+            }
+        }
+        .coordinateSpace(name: "agenda")
+        .frame(height: height)
+        .mask {
+            VStack(spacing: 0) {
+                Color.black
+                LinearGradient(colors: [.black, .clear], startPoint: .top, endPoint: .bottom).frame(height: more ? min(36, height / 4) : 0)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if more {
+                HStack(spacing: 4) {
+                    Image(systemName: "chevron.down").font(.system(size: 8, weight: .bold))
+                    Text(calendarText("More below", "Hay más abajo")).font(.system(size: 10, weight: .semibold))
+                }
+                .padding(.horizontal, 9).padding(.vertical, 3)
+                .background(Capsule(style: .circular).fill(FlyoutStyle.card(dark: scheme == .dark)))
+                .overlay(Capsule(style: .circular).stroke(Color.primary.opacity(0.14), lineWidth: 0.5))
+                .accessibilityElement(children: .combine)
+                .accessibilityIdentifier("calendar.more")
+                .allowsHitTesting(false)
+            }
+        }
+    }
+}
+
+/// Offers its content this height: the panel sizes itself to its content, which by itself offers none.
+struct OfferedHeight: Layout {
+    let height: CGFloat
+    private func offer(_ proposal: ProposedViewSize) -> ProposedViewSize {
+        ProposedViewSize(width: proposal.width, height: height)
+    }
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        subviews.first?.sizeThatFits(offer(proposal)) ?? .zero
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        subviews.first?.place(at: bounds.origin, proposal: offer(proposal))
+    }
+}
+
+struct FillsColumn: LayoutValueKey {
+    static let defaultValue = false
+}
+
+/// A column in which one view gets what the others leave of `room`, so none of their heights is written down.
+struct FillColumn: Layout {
+    let room: CGFloat
+    let spacing: CGFloat
+    /// The filling view's height, given what is left.
+    let height: (CGFloat) -> CGFloat
+    private func heights(_ width: CGFloat?, _ subviews: Subviews) -> [CGFloat] {
+        let ideal = ProposedViewSize(width: width, height: nil)
+        var heights = subviews.map { $0[FillsColumn.self] ? 0 : $0.sizeThatFits(ideal).height }
+        let left = room - heights.reduce(0, +) - spacing * CGFloat(max(0, subviews.count - 1))
+        if let index = subviews.firstIndex(where: { $0[FillsColumn.self] }) { heights[index] = height(left) }
+        return heights
+    }
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let width = proposal.width ?? subviews.map { $0.sizeThatFits(.unspecified).width }.max() ?? 0
+        let total = heights(width, subviews).reduce(0, +) + spacing * CGFloat(max(0, subviews.count - 1))
+        return CGSize(width: width, height: total)
+    }
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var y = bounds.minY
+        for (subview, height) in zip(subviews, heights(bounds.width, subviews)) {
+            subview.place(at: CGPoint(x: bounds.minX, y: y), proposal: ProposedViewSize(width: bounds.width, height: height))
+            y += height + spacing
+        }
     }
 }
 

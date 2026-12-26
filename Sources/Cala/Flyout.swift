@@ -25,10 +25,21 @@ final class FlyoutModel: ObservableObject {
     /// lags in a panel of an app that is not active.
     @Published var moreHover: String?
     @Published var moreMenuItem: String?
+    /// Stand-ins for the clock pane's events, calendar and day. Only tests set them.
+    var clockAgenda: CalendarService?
+    var clockCalendar = Calendar.current
+    var clockToday: Date?
+}
+
+private struct RowPaddingKey: EnvironmentKey { static let defaultValue: CGFloat = 6 }
+extension EnvironmentValues {
+    /// Above and below each Row. Only the clock panel tightens it.
+    var rowPadding: CGFloat { get { self[RowPaddingKey.self] } set { self[RowPaddingKey.self] = newValue } }
 }
 
 struct Row: View {
     @Environment(\.themeAccent) private var accent
+    @Environment(\.rowPadding) private var verticalPadding
     let icon: String?
     let title: String
     var subtitle: String? = nil
@@ -37,6 +48,8 @@ struct Row: View {
     var shape: AnyView? = nil
     var level: Double? = nil
     var status: String? = nil
+    /// false: no hover background, for a row that is disabled.
+    var highlights = true
     var action: () -> Void
     @State private var hover = false
     var body: some View {
@@ -64,9 +77,9 @@ struct Row: View {
                 Spacer(minLength: 8)
                 if checked { Image(systemName: "checkmark").font(.system(size: 11, weight: .semibold)).foregroundStyle(accent) }
             }
-            .padding(.vertical, 6)
+            .padding(.vertical, verticalPadding)
             .frame(maxWidth: .infinity, alignment: .leading)
-            .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(hover ? 0.09 : 0)))
+            .background(RoundedRectangle(cornerRadius: 7).fill(Color.primary.opacity(hover && highlights ? 0.09 : 0)))
             .contentShape(Rectangle())
         }
         .buttonStyle(.plainPointer)
@@ -167,7 +180,8 @@ struct FlyoutView: View {
             case trayTrash: TrashPane()
             case trayUser: UserPane()
             case trayKB: KeyboardPane(model: model)
-            case trayClock: CalendarPane(maxAgendaHeight: min(400, max(60, min(fm.availableHeight, fm.roomAboveBar) - 506)))
+            case trayClock: CalendarPane(agenda: fm.clockAgenda ?? .shared, room: interiorHeight,
+                                         cal: fm.clockCalendar, today: fm.clockToday)
             case trayUsage, UsageProvider.claude.trayID, UsageProvider.codex.trayID:
                 UsagePane(model: model, maxHeight: min(interiorHeight, max(300, fm.availableHeight - 40)))
             default: EmptyView()
@@ -657,7 +671,7 @@ final class FlyoutController {
         }
     }
 
-    private func preparePresentation(kind: String, barTop: CGFloat, centerX: CGFloat, screenFrame: NSRect, visibleFrame: NSRect) {
+    func preparePresentation(kind: String, barTop: CGFloat, centerX: CGFloat, screenFrame: NSRect, visibleFrame: NSRect) {
         self.barTop = barTop; self.centerX = centerX; self.screenFrame = screenFrame
         fm.availableHeight = max(300, visibleFrame.height - 90)
         let roomAboveBar = visibleFrame.maxY - barTop - 14
@@ -841,17 +855,41 @@ struct BatteryPane: View {
 struct CalendarPane: View {
     @ObservedObject var store = ConfigStore.shared
     @ObservedObject var agenda = CalendarService.shared
-    var maxAgendaHeight: CGFloat = 240
+    /// The height the screen leaves the pane. The panel never changes height while the screen stays the same.
+    var room: CGFloat = .infinity
+    var cal = Calendar.current
+    /// nil: the real clock. Tests pin a day to reach months of 4, 5 and 6 weeks.
+    var today: Date?
     @Environment(\.themeAccent) private var accent
     @State private var offset = 0
-    private let cal = Calendar.current
-    private var month: Date { cal.date(byAdding: .month, value: offset, to: Date())! }
+    private var now: Date { today ?? Date() }
+    private var month: Date { cal.date(byAdding: .month, value: offset, to: now)! }
+
+    /// The sizes that shrink on a short screen.
+    private struct Metrics {
+        var spacing: CGFloat, clock: CGFloat, weekday: CGFloat, day: CGFloat, weekSpacing: CGFloat
+        var divider: CGFloat, rowPadding: CGFloat, rowSpacing: CGFloat
+        /// The events section, its title included: below `least` the next, tighter layout is used.
+        var least: CGFloat
+        static let regular = Metrics(spacing: 8, clock: 28, weekday: 20, day: 30, weekSpacing: 2,
+                                     divider: 2, rowPadding: 6, rowSpacing: 8, least: 174)
+        static let compact = Metrics(spacing: 4, clock: 20, weekday: 16, day: 24, weekSpacing: 0,
+                                     divider: 0, rowPadding: 3, rowSpacing: 0, least: 120)
+    }
+
+    /// The events section takes what the rest leaves, up to a title and 260 points of events; a little more when the
+    /// screen has plenty.
+    private static func eventsHeight(_ left: CGFloat) -> CGFloat {
+        left < 284 ? left : min(364, max(284, left - 40))
+    }
 
     private var days: [Date?] {
         let start = cal.date(from: cal.dateComponents([.year, .month], from: month))!
         let n = cal.range(of: .day, in: .month, for: start)!.count
         let lead = (cal.component(.weekday, from: start) - cal.firstWeekday + 7) % 7
-        return Array(repeating: nil, count: lead) + (0..<n).map { cal.date(byAdding: .day, value: $0, to: start) }
+        let cells: [Date?] = Array(repeating: nil, count: lead) + (0..<n).map { cal.date(byAdding: .day, value: $0, to: start) }
+        // Always six weeks: a month of four or five would otherwise move the arrows.
+        return cells + Array(repeating: nil, count: 42 - cells.count)
     }
     private var weekdays: [String] {
         let s = cal.veryShortStandaloneWeekdaySymbols
@@ -859,51 +897,13 @@ struct CalendarPane: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 8) {
-            TimelineView(.periodic(from: .now, by: 1)) { ctx in
-                VStack(alignment: .leading, spacing: 0) {
-                    Text(ctx.date, format: .dateTime.hour().minute().second()).font(.system(size: 28, weight: .light))
-                    Text(ctx.date, format: .dateTime.weekday(.wide).day().month(.wide).year())
-                        .font(.system(size: 12)).flyoutSecondary()
-                }
+        OfferedHeight(height: room) {
+            // The first layout that fits. Its height depends on the room alone, never on the month or the events.
+            ViewThatFits(in: .vertical) {
+                column(.regular)
+                column(.compact)
+                scrollingColumn(.compact)
             }
-            Divider()
-            HStack {
-                Text(month, format: .dateTime.month(.wide).year()).font(.system(size: 13, weight: .semibold))
-                Spacer()
-                nav("chevron.up") { offset -= 1 }.help(calendarText("Previous month", "Mes anterior"))
-                nav("chevron.down") { offset += 1 }.help(calendarText("Next month", "Mes siguiente"))
-            }
-            let cols = Array(repeating: GridItem(.flexible(), spacing: 0), count: 7)
-            LazyVGrid(columns: cols, spacing: 2) {
-                ForEach(Array(weekdays.enumerated()), id: \.offset) { _, d in
-                    Text(d).font(.system(size: 10, weight: .medium)).flyoutSecondary().frame(height: 20)
-                }
-                ForEach(Array(days.enumerated()), id: \.offset) { _, d in
-                    if let d {
-                        let today = cal.isDateInToday(d)
-                        Text("\(cal.component(.day, from: d))")
-                            .font(.system(size: 12, weight: today ? .bold : .regular))
-                            .foregroundStyle(today ? Color.white : Color.primary)
-                            .frame(width: 30, height: 30)
-                            .background(Circle().fill(today ? accent : Color.clear))
-                    } else { Color.clear.frame(height: 30) }
-                }
-            }
-            Divider().padding(.vertical, 2)
-            if store.config.calendarEnabled {
-                UpcomingEventsView(agenda: agenda, days: store.config.calendarDays, maxHeight: maxAgendaHeight) {
-                    agenda.open(config: store.config)
-                }
-                Divider().padding(.vertical, 2)
-            }
-            Row(icon: "calendar", title: calendarText("Open Calendar", "Abrir Calendario")) { NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Calendar.app")) }
-            Row(icon: "slider.horizontal.3", title: calendarText("Configure Calendar…", "Configurar calendario…")) {
-                NotificationCenter.default.post(name: .flyoutHide, object: nil)
-                SettingsWindowController.shared.show(detail: .calendar)
-            }
-            if offset != 0 { Row(icon: "arrow.uturn.backward", title: calendarText("Back to today", "Volver a hoy")) { offset = 0 } }
-            LinkRow(title: calendarText("Notification settings", "Ajustes de notificaciones"), pane: "com.apple.Notifications-Settings.extension")
         }
         .onAppear { agenda.open(config: store.config) }
         .onChange(of: store.config.calendarEnabled) { _, _ in agenda.open(config: store.config) }
@@ -911,9 +911,104 @@ struct CalendarPane: View {
         .onChange(of: store.config.calendarExcludedIDs) { _, _ in agenda.open(config: store.config) }
     }
 
+    private func column(_ m: Metrics) -> some View {
+        FillColumn(room: room, spacing: m.spacing, height: { max(m.least, Self.eventsHeight($0)) }) {
+            header(m)
+            if store.config.calendarEnabled {
+                events(scrolls: true).layoutValue(key: FillsColumn.self, value: true)
+                Divider().padding(.vertical, m.divider)
+            }
+            footer(m)
+        }
+    }
+
+    /// For a screen too short even for the compact column: the month and its arrows stay, the rest scrolls.
+    private func scrollingColumn(_ m: Metrics) -> some View {
+        FillColumn(room: room, spacing: m.spacing, height: { max(96, $0) }) {
+            header(m)
+            MoreBelowScrollView {
+                VStack(alignment: .leading, spacing: m.spacing) {
+                    if store.config.calendarEnabled {
+                        events(scrolls: false)
+                        Divider().padding(.vertical, m.divider)
+                    }
+                    footer(m)
+                }
+            }
+            .layoutValue(key: FillsColumn.self, value: true)
+        }
+    }
+
+    private func events(scrolls: Bool) -> some View {
+        UpcomingEventsView(agenda: agenda, days: store.config.calendarDays, scrolls: scrolls) {
+            agenda.open(config: store.config)
+        }
+    }
+
+    private func header(_ m: Metrics) -> some View {
+        Group {
+            TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(ctx.date, format: .dateTime.hour().minute().second()).font(.system(size: m.clock, weight: .light))
+                    Text(ctx.date, format: .dateTime.weekday(.wide).day().month(.wide).year())
+                        .font(.system(size: 12)).flyoutSecondary()
+                }
+            }
+            Divider()
+            HStack {
+                Text(month, format: .dateTime.month(.wide).year()).font(.system(size: 13, weight: .semibold))
+                    .lineLimit(1)
+                    .accessibilityIdentifier("calendar.month")
+                Spacer()
+                nav("chevron.up") { offset -= 1 }.help(calendarText("Previous month", "Mes anterior"))
+                    .accessibilityLabel(calendarText("Previous month", "Mes anterior"))
+                    .accessibilityIdentifier("calendar.previous")
+                nav("chevron.down") { offset += 1 }.help(calendarText("Next month", "Mes siguiente"))
+                    .accessibilityLabel(calendarText("Next month", "Mes siguiente"))
+                    .accessibilityIdentifier("calendar.next")
+            }
+            let cols = Array(repeating: GridItem(.flexible(), spacing: 0), count: 7)
+            LazyVGrid(columns: cols, spacing: m.weekSpacing) {
+                ForEach(Array(weekdays.enumerated()), id: \.offset) { _, d in
+                    Text(d).font(.system(size: 10, weight: .medium)).flyoutSecondary().frame(height: m.weekday)
+                }
+                ForEach(Array(days.enumerated()), id: \.offset) { _, d in
+                    if let d {
+                        let today = cal.isDate(d, inSameDayAs: now)
+                        Text("\(cal.component(.day, from: d))")
+                            .font(.system(size: 12, weight: today ? .bold : .regular))
+                            .foregroundStyle(today ? Color.white : Color.primary)
+                            .frame(width: m.day, height: m.day)
+                            .background(Circle().fill(today ? accent : Color.clear))
+                    } else { Color.clear.frame(height: m.day) }
+                }
+            }
+            Divider().padding(.vertical, m.divider)
+        }
+    }
+
+    private func footer(_ m: Metrics) -> some View {
+        VStack(alignment: .leading, spacing: m.rowSpacing) {
+            Row(icon: "calendar", title: calendarText("Open Calendar", "Abrir Calendario")) { NSWorkspace.shared.open(URL(fileURLWithPath: "/System/Applications/Calendar.app")) }
+            Row(icon: "slider.horizontal.3", title: calendarText("Configure Calendar…", "Configurar calendario…")) {
+                NotificationCenter.default.post(name: .flyoutHide, object: nil)
+                SettingsWindowController.shared.show(detail: .calendar)
+            }
+            // Dimmed rather than removed on the current month: a row that appears would move the arrows.
+            Row(icon: "arrow.uturn.backward", title: calendarText("Back to today", "Volver a hoy"), highlights: offset != 0) { offset = 0 }
+                .disabled(offset == 0)
+            LinkRow(title: calendarText("Notification settings", "Ajustes de notificaciones"), pane: "com.apple.Notifications-Settings.extension")
+        }
+        .environment(\.rowPadding, m.rowPadding)
+    }
+
     func nav(_ icon: String, _ a: @escaping () -> Void) -> some View {
-        Button(action: a) { Image(systemName: icon).font(.system(size: 11, weight: .semibold)).frame(width: 26, height: 22) }
-            .buttonStyle(.plainPointer)
+        Button(action: a) {
+            // Without a content shape a plain button only takes clicks on the drawn chevron, about 10 × 6 points.
+            Image(systemName: icon).font(.system(size: 11, weight: .semibold)).frame(width: 26, height: 22)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plainPointer)
     }
 }
 

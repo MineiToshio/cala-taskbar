@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 
 struct Config {
     var calendarEnabled = true
@@ -92,16 +93,17 @@ final class EKEventStore {
     func predicateForEvents(withStart start: Date, end: Date, calendars: [EventCalendar]) -> Int { calendars.count }
     func events(matching predicate: Int) -> [Event] {
         precondition(!Thread.isMainThread)
-        let held = Self.lock.withLock {
+        // The title is taken when the read starts, so a slow read returns what the calendar held then.
+        let (held, title) = Self.lock.withLock {
             Self.readCount += 1
             defer { Self.holdNextRead = false }
-            return Self.holdNextRead
+            return (Self.holdNextRead, Self.meetingTitle)
         }
         if held {
             Self.readStarted.signal()
             precondition(Self.resumeRead.wait(timeout: .now() + 5) == .success)
         }
-        return [Event(title: Self.lock.withLock { Self.meetingTitle })]
+        return [Event(title: title)]
     }
 }
 
@@ -218,3 +220,25 @@ waitUntil("A superseding refresh erased the explicit permission request") {
 }
 service.stop()
 print("PASS calendar honors an explicit permission request queued before an automatic refresh")
+
+service.start()
+EKEventStore.useMeeting("Before the slow read")
+service.refreshWithoutRequest(config: config)
+waitUntil("The service did not reload") { service.events.first?.title == "Before the slow read" }
+var published: [String] = []
+let watching = service.$events.sink { published.append(contentsOf: $0.map(\.title)) }
+EKEventStore.useMeeting("Slow and outdated")
+EKEventStore.holdRead()
+service.refreshWithoutRequest(config: config)
+precondition(EKEventStore.readStarted.wait(timeout: .now() + 5) == .success)
+EKEventStore.useMeeting("Newest")
+let asked = Date()
+for _ in 0..<20 { service.open(config: config) }
+precondition(Date().timeIntervalSince(asked) < 1, "Asking for events must not wait for a read in progress")
+precondition(service.events.first?.title == "Before the slow read", "The last events stay while a read is slow")
+EKEventStore.resumeRead.signal()
+waitUntil("The newest events did not arrive") { service.events.first?.title == "Newest" }
+precondition(!published.contains("Slow and outdated"), "A superseded slow read must never be published")
+watching.cancel()
+service.stop()
+print("PASS calendar never waits for a slow read and never publishes a superseded one")
