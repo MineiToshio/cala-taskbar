@@ -1987,6 +1987,64 @@ final class AgentHistorySourceTests: XCTestCase {
         XCTAssertEqual(result.skippedItems, 2)
     }
 
+    /// While another process holds Codex's coordination lock, the reduced Codex would wait for it without seeing a fork
+    /// made meanwhile. The complete one looks for forks after it has the lock.
+    func testCompleteCodexIsUsedWhileItsCoordinationLockIsBusyOrCannotBeChecked() throws {
+        // From the start, or taken once the first conversation of the group is being deleted, or after the checks.
+        for (state, usesReduced) in [("missing", true), ("free", true), ("held", false), ("taken", false), ("late", false), ("link", false), ("folder", false), ("unreadable", false)] {
+            try? FileManager.default.removeItem(atPath: fixture.home + "/.codex")
+            let ids = [uuid(), uuid()]
+            var paths = [String: String]()
+            for (offset, id) in ids.enumerated() { paths[id] = try dated(id, day: 1, padding: offset == 0 ? 2000 : 0) }
+            try index(paths.map { ($0.key, $0.value, 45, false) })
+            let codex = try reduced(paths)
+            let lock = fixture.home + "/.codex/thread-writer-locks/.coordination.lock", target = fixture.home + "/lock-target"
+            var held: Int32 = -1
+            defer { if held >= 0 { close(held) } }
+            func hold() {
+                held = open(lock, O_RDWR | O_CREAT | O_CLOEXEC, 0o600)
+                XCTAssertEqual(flock(held, LOCK_EX | LOCK_NB), 0)
+            }
+            switch state {
+            case "free": try write(".codex/thread-writer-locks/.coordination.lock", "")
+            case "held": hold()
+            case "taken": codex.small.onDelete = { if $0 == ids[0] { hold() } }
+            case "link":
+                try write("lock-target", "")
+                XCTAssertEqual(symlink(target, lock), 0)
+            case "folder": try FileManager.default.createDirectory(atPath: lock, withIntermediateDirectories: false)
+            case "unreadable":
+                try write(".codex/thread-writer-locks/.coordination.lock", "")
+                XCTAssertEqual(chmod(lock, 0), 0)
+            default: break
+            }
+            var ctx = context()
+            ctx.deletionProgress = { if case .phase = $0, state == "late", held < 0 { hold() } }
+            let result = codex.source.perform(try codexRow(.olderThan30Days, codex.source.discover(context())), ctx)
+            XCTAssertTrue(result.done, "\(state) \(result.problems)")
+            XCTAssertEqual(codex.small.requests, usesReduced ? ids : state == "taken" ? [ids[0]] : [], state)
+            XCTAssertEqual(codex.full.requests, usesReduced ? [] : state == "taken" ? [ids[1]] : ids, state)
+            if state == "missing" { XCTAssertFalse(FileManager.default.fileExists(atPath: lock), "Only Codex creates it") }
+        }
+    }
+
+    /// Cala only looks at the lock: Codex needs it for the deletion.
+    func testTheCoordinationLockIsFreeWhenTheReducedCodexIsAsked() throws {
+        let id = uuid(), path = try dated(id, day: 1)
+        try index([(id, path, 45, false)])
+        let codex = try reduced([id: path])
+        let lock = try write(".codex/thread-writer-locks/.coordination.lock", "")
+        var free = false
+        codex.small.onDelete = { _ in
+            let fd = open(lock, O_RDONLY | O_CLOEXEC)
+            free = flock(fd, LOCK_EX | LOCK_NB) == 0
+            close(fd)
+        }
+        XCTAssertTrue(codex.source.perform(try codexRow(.olderThan30Days, codex.source.discover(context())), context()).done)
+        XCTAssertEqual(codex.small.requests, [id])
+        XCTAssertTrue(free)
+    }
+
     // MARK: Changes while Codex or the process capture takes its time
 
     private func append(_ path: String) {

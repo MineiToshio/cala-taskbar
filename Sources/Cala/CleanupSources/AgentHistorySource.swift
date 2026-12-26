@@ -1923,9 +1923,10 @@ fileprivate final class CodexReducedHome {
 
     /// The folder that has everything Codex needs to see to delete this family. Nil when that is not certain.
     func folder(for item: HistoryItem) -> String? {
-        guard referencesAreComplete, item.archiveAgrees, Self.supports(codex), hasNoName(item.members.map(\.id)) else { return nil }
-        // Transcripts created since the group was read. After this, the time left until Codex unlinks the files is
-        // shorter than the one between Codex's own reading of every transcript and that same moment.
+        guard referencesAreComplete, item.archiveAgrees, Self.supports(codex), hasNoName(item.members.map(\.id)),
+              coordinationLockIsFree() else { return nil }
+        // Transcripts created since the group was read. `delete` looks at the lock again after this, so what is left
+        // unseen is a fork made in the milliseconds until Codex has the lock, or one that takes the lock in the last of them.
         referencesAreComplete = CleanupTiming.measure("Codex new references") { references.addNew() }
         guard referencesAreComplete, references.areInside(item.members) else { return nil }
         let folders = Set(item.members.map { ($0.path as NSString).deletingLastPathComponent })
@@ -1947,6 +1948,20 @@ fileprivate final class CodexReducedHome {
         return !ids.contains { namedThreads?.text.contains($0.lowercased()) != false }
     }
 
+    /// Codex takes this lock before it looks for forks and attached threads. If it had to wait for it, the reduced one
+    /// would not see those created meanwhile, but the complete one would. Only a look: Codex needs the lock itself.
+    /// False when it cannot be known. The file is never created, and no link is followed.
+    private func coordinationLockIsFree() -> Bool {
+        let fd = open(codex + "/thread-writer-locks/.coordination.lock", O_RDONLY | O_NONBLOCK | O_NOFOLLOW_ANY | O_CLOEXEC)
+        // Without the file, nobody has the lock.
+        guard fd >= 0 else { return errno == ENOENT }
+        defer { Darwin.close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & S_IFMT == S_IFREG, flock(fd, LOCK_EX | LOCK_NB) == 0 else { return false }
+        // Closing is not enough if a process being started has a copy of the descriptor.
+        return flock(fd, LOCK_UN) == 0
+    }
+
     func delete(_ id: String, in folder: String, isCancelled: () -> Bool) -> CodexDeletion {
         // Archived threads are in their own folder, and Codex tells them apart by it.
         let archived = folder == codex + "/archived_sessions" || folder.hasPrefix(codex + "/archived_sessions/")
@@ -1955,7 +1970,9 @@ fileprivate final class CodexReducedHome {
         let next = home + "/next"
         unlink(next)
         guard unlink(other) == 0 || errno == ENOENT, symlink(folder, next) == 0, rename(next, link) == 0,
-              WorktreeCleanupCore.realPath(link) == folder else { return .refused(nil) }
+              WorktreeCleanupCore.realPath(link) == folder,
+              // The last thing before asking.
+              coordinationLockIsFree() else { return .refused(nil) }
         let result = server.delete(id, isCancelled: isCancelled)
         if result == .lost || result == .unsupported { isLost = true }
         return result
