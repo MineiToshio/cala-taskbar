@@ -117,6 +117,12 @@ enum ProjectsSettingsSnapshots {
             let directory = try variant.directory(in: output)
             appLanguageOverride = variant.language
             store.config.theme = variant.dark ? "system" : "snow"
+            let integrations = IntegrationsPane(open: { _ in })
+                .environment(\.settingsSnapshot, pageFixture)
+                .padding(34)
+                .frame(width: 640)
+                .background(Color(nsColor: .windowBackgroundColor))
+            _ = try captureView(integrations, name: "settings-integrations", output: directory, appearance: variant.appearance)
             for state in states {
                 store.config.trayLayout[trayNeon] = (state.name == "neon-hidden" ? TrayPlace.hidden : .bar).rawValue
                 neon.publishFixture(state.connected ? snapshot : nil, now: now, connected: state.connected,

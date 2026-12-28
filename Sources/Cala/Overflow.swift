@@ -97,7 +97,7 @@ private func trayGlyphContent(id: String, model: TaskbarModel?) -> some View {
         case trayProjects:
             Image(systemName: "chevron.left.forwardslash.chevron.right").font(.system(size: 14))
         case trayNeon:
-            Image(systemName: TrayItems.neon.symbol).font(.system(size: 14))
+            NeonMark()
         case trayBatt:
             Image(systemName: model?.batt.map(TaskbarModel.batterySymbol) ?? "battery.100").font(.system(size: 14))
         case trayUser:
@@ -535,7 +535,7 @@ struct TrayMoreCells: View {
         .buttonStyle(.plain)
         .highPriorityGesture(drag(id, columns: columns))
         .scaleEffect(lifted ? 1.08 : 1)
-        .shadow(color: .black.opacity(lifted ? 0.18 : 0), radius: 6, y: 2)
+        .shadow(color: .black.opacity(lifted && id != trayNeon ? 0.18 : 0), radius: 6, y: 2)
         .offset(liftOffset(id, columns: columns))
         // The lifted icon tracks the pointer with no lag; only the others animate into place.
         .transaction { if lifted { $0.animation = nil } }

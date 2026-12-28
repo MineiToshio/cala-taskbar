@@ -171,6 +171,7 @@ struct NeonPane: View {
 
     private func header(now: Date) -> some View {
         HStack(spacing: 7) {
+            NeonMark()
             Text(TrayItems.neon.title).font(.system(size: 14, weight: .semibold))
                 .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 0)
@@ -246,7 +247,12 @@ private struct NeonQuotaContent: View {
 
     private func notice(_ text: String, warning: Bool = false, settings: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 7) {
-            Label(text, systemImage: warning ? "exclamationmark.triangle" : TrayItems.neon.symbol)
+            Label {
+                Text(text)
+            } icon: {
+                if warning { Image(systemName: "exclamationmark.triangle") }
+                else { NeonMark(size: 12) }
+            }
                 .font(.system(size: 12))
                 .foregroundStyle(warning ? NeonText.color(.warning, muted: false, dark: dark) : FlyoutStyle.secondary(dark: dark))
                 .fixedSize(horizontal: false, vertical: true)
@@ -390,14 +396,14 @@ struct NeonTrayFace: View {
 
     var body: some View {
         VStack(spacing: 3) {
-            Image(systemName: TrayItems.neon.symbol).font(.system(size: 14))
+            NeonMark()
             if let item = service.bar {
                 Text(item.level == .limit ? tx("Limit", "Límite") : "\(item.leftPercent)%")
                     .font(.system(size: 9.5, weight: .medium)).monospacedDigit().fixedSize()
+                    .foregroundStyle(NeonText.color(item.level, muted: item.stale, dark: scheme == .dark))
             }
         }
         .frame(width: 30)
-        .foregroundStyle(service.bar.map { NeonText.color($0.level, muted: $0.stale, dark: scheme == .dark) } ?? .primary)
         .accessibilityHidden(true)
     }
 }

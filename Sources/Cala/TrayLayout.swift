@@ -29,7 +29,7 @@ enum TrayItems {
     static let music = TrayItemInfo(id: trayMusic, englishTitle: "Music", spanishTitle: "Música",
                                     symbol: "music.note", defaultPlace: .hidden)
 
-    static let neon = TrayItemInfo(id: trayNeon, englishTitle: "Neon", symbol: "cylinder.split.1x2", defaultPlace: .bar)
+    static let neon = TrayItemInfo(id: trayNeon, englishTitle: "Neon", symbol: "", defaultPlace: .bar)
 
     static let user = TrayItemInfo(id: trayUser, englishTitle: "User", spanishTitle: "Usuario",
                                    symbol: "person.crop.circle", defaultPlace: .more)

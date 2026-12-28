@@ -86,7 +86,7 @@ struct BarView: View {
                 TrayView(model: model, screenKey: screenKey, liftedID: id, shown: presentation.shown)
                     .fixedSize(horizontal: true, vertical: false)
                     .scaleEffect(1.12)
-                    .shadow(color: .black.opacity(0.35), radius: 8, y: 3)
+                    .shadow(color: .black.opacity(id == trayNeon ? 0 : 0.35), radius: 8, y: 3)
                     .frame(height: store.barHeight)
                     .position(x: model.dragX, y: store.barHeight / 2)
                     .allowsHitTesting(false)

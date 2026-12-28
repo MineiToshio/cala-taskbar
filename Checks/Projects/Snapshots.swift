@@ -304,6 +304,20 @@ enum ProjectsSnapshots {
                                                                     appearance: variant.appearance)
                 if let normalWidth { precondition(close(size.width, normalWidth), "Neon's bar width must stay stable") }
                 if name == "normal" { normalWidth = size.width }
+                if name == "75" {
+                    let renderer = ImageRenderer(content: bar.fixedSize()
+                        .frame(width: size.width, height: size.height)
+                        .environment(\.colorScheme, variant.dark ? .dark : .light))
+                    renderer.scale = 2
+                    guard let image = renderer.cgImage,
+                          let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
+                        throw SnapshotError("Could not render the Neon bar at 2×")
+                    }
+                    guard image.width == Int(size.width * 2), image.height == Int(size.height * 2) else {
+                        throw SnapshotError("2× bar size \(image.width)×\(image.height) does not match 1× bar size \(size)")
+                    }
+                    try data.write(to: directory.appendingPathComponent("bar-75-2x.png"))
+                }
                 if name == "stale" {
                     precondition(title == tx("Neon: fake-shop, 22% of transfer left · Stale data",
                                              "Neon: fake-shop, queda 22% de transferencia · Datos vencidos"))

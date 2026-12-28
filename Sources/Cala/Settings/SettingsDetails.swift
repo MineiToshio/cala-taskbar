@@ -33,22 +33,22 @@ enum SettingsDetail: String, Identifiable {
         }
     }
 
-    var icon: String {
+    @ViewBuilder var icon: some View {
         switch self {
-        case .cpuMemory: "cpu"
-        case .disk: "internaldrive"
-        case .weather: TrayItems.weather.symbol
-        case .music: TrayItems.music.symbol
-        case .projects: "chevron.left.forwardslash.chevron.right"
-        case .mail: "envelope.fill"
-        case .tasks: "checklist"
-        case .calendar: "calendar"
-        case .usage: TrayItems.usage.symbol
-        case .user: TrayItems.user.symbol
-        case .github: "chevron.left.forwardslash.chevron.right"
-        case .neon: TrayItems.neon.symbol
-        case .vercel: "triangle.fill"
-        case .sentry: "exclamationmark.triangle"
+        case .cpuMemory: Image(systemName: "cpu")
+        case .disk: Image(systemName: "internaldrive")
+        case .weather: Image(systemName: TrayItems.weather.symbol)
+        case .music: Image(systemName: TrayItems.music.symbol)
+        case .projects: Image(systemName: "chevron.left.forwardslash.chevron.right")
+        case .mail: Image(systemName: "envelope.fill")
+        case .tasks: Image(systemName: "checklist")
+        case .calendar: Image(systemName: "calendar")
+        case .usage: Image(systemName: TrayItems.usage.symbol)
+        case .user: Image(systemName: TrayItems.user.symbol)
+        case .github: Image(systemName: "chevron.left.forwardslash.chevron.right")
+        case .neon: NeonMark()
+        case .vercel: Image(systemName: "triangle.fill")
+        case .sentry: Image(systemName: "exclamationmark.triangle")
         }
     }
 
@@ -105,7 +105,7 @@ struct IntegrationsPane: View {
             ForEach(SettingsDetail.integrations) { detail in
                 SettingsDetailLink(detail: detail, open: open) {
                     HStack(spacing: 12) {
-                        Image(systemName: detail.icon).frame(width: 22).foregroundStyle(.secondary)
+                        detail.icon.frame(width: 22).foregroundStyle(.secondary)
                             .accessibilityHidden(true)
                         VStack(alignment: .leading, spacing: 3) {
                             Text(detail.title).font(.system(size: 13, weight: .medium))

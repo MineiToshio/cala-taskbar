@@ -535,10 +535,11 @@ The primary cohort tests 10%, 25%, 50%, 75% and 90% of the cycle with the same f
 
 The open-cycle table replays both active shared weekly meters at 10%, 25%, 50%, 75% and 90% of the time elapsed from the scheduled start to the cutoff. It uses the last retained fresh reading available at each sampled time and uses the copied cache at the cutoff itself. Phase coverage separates fresh readings, candidate risk, visible timing, undated warnings, balances and guard reasons. Pass `--summary-output <file>` to the real wrapper to save the compact paired table alongside the full stdout report.
 
-### Usage visual references (reviewed 2026-11-21)
+### Integration visual references
 - [OpenAI Codex app introduction](https://openai.com/index/introducing-the-codex-app/) and [official launch video](https://www.youtube.com/watch?v=HFM3se4lNiw): app-specific cloud/terminal cue, simplified here for small nominative UI marks. The [current app documentation](https://learn.chatgpt.com/docs/app) describes the unified ChatGPT desktop app; app branding varies by surface.
 - [OpenAI brand guidelines](https://openai.com/brand/): monochrome OpenAI identity; the blue/lilac UI accent (#4758B8 light / #A6B4FF dark) is an app-inspired choice, not an asserted official OpenAI brand color.
 - [Claude](https://claude.com/): spark/starburst and coral cue, based on #D97757, with #E28A6B in dark mode and #A94E32 ink in light mode to improve small-heading contrast. These independent nominative marks are not official logo reproductions.
+- The Neon tray item and integration settings use the official black and white Neon logomarks. Their path is drawn as a SwiftUI Shape from the supplied 64 × 64 SVGs. [Neon brand assets](https://neon.com/brand)
 
 ## Calendar events
 `CalendarService` is separate from `TaskbarModel`. The Join pill, clock flyout and Calendar settings observe it. Starting the service registers observers. A serial utility queue checks authorization, creates the store on demand, fetches bounded-range events and calendar metadata, and converts EventKit objects to value snapshots. Only an explicit `open(config:)` call during an enabled run can request full access. Revision checks skip superseded reads and reject stale results. The store never writes events.

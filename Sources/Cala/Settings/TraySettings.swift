@@ -166,7 +166,7 @@ struct TrayPane: View {
     private func itemLabel(_ info: TrayItemInfo, detail: SettingsDetail?, caption: String?) -> some View {
         HStack(spacing: 10) {
             Group {
-                if info.id == trayDocker { TrayGlyph(id: trayDocker) }
+                if info.id == trayDocker || info.id == trayNeon { TrayGlyph(id: info.id) }
                 else { Image(systemName: info.symbol) }
             }
             .frame(width: 22).foregroundStyle(.secondary).accessibilityHidden(true)

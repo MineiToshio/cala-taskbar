@@ -140,6 +140,7 @@ Fields decode independently: malformed calendar settings do not reset other vali
 | `__t_docker` | Docker | Bar |
 | `__t_servers` | Local servers | Bar |
 | `__t_projects` | Projects | Bar |
+| `__t_neon` | Neon (shown only while connected) | Bar |
 | `__t_mail` | Mail | Bar |
 | `__t_tasks` | Tasks | Bar |
 | `__t_batt` | Battery | Bar |
