@@ -50,7 +50,8 @@ enum NeonQuota {
         var orgCount: Int
         var unreadProjects: Int
         var unreadOrgs: Int
-        var readAt: Date
+        /// Last successful read. Failed attempts still carry progress for the next read.
+        var readAt: Date?
     }
 
     struct Meter: Equatable, Sendable {

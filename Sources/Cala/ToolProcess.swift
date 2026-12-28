@@ -286,11 +286,12 @@ enum ToolProcess: ToolRunning {
         }
 
         func close() {
-            lock.withLock {
-                guard !closed else { return }
-                closed = true
-                pids.forEach(killGroup)
-            }
+            // A spawn can block in the filesystem. Quit must still reach the Dock cleanup.
+            guard lock.lock(before: .now + 0.5) else { return }
+            defer { lock.unlock() }
+            guard !closed else { return }
+            closed = true
+            pids.forEach(killGroup)
         }
 
         func spawn(_ launch: () -> (pid_t, Int32)) -> (pid_t, Int32) {

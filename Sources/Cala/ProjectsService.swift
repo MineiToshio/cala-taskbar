@@ -60,22 +60,30 @@ final class ProjectsService: ObservableObject {
     private var githubAlertPending = false
     private var pendingDeployAlerts: [ProjectFailure] = []
 
-    var available: Bool { hasVisibleTabs }
+    var available: Bool { navigation.available }
     var hasVisibleTabs: Bool { hasActivitySource || hasToken(.vercel) || neon.connected }
 
-    var hasActivitySource: Bool {
-        Self.hasActivitySource(github: githubStatus, connections: connections)
+    var hasActivitySource: Bool { navigation.activityTabs }
+
+    private var navigation: (available: Bool, activityTabs: Bool) {
+        Self.navigation(github: githubStatus, connections: connections, neonConnected: neon.connected)
     }
 
-    static func hasActivitySource(github: ProjectsGitHubStatus,
-                                  connections: [ProjectsProvider: ProjectsConnection]) -> Bool {
-        if case .connected = github { return true }
-        return connections.values.contains {
+    static func navigation(github: ProjectsGitHubStatus, connections: [ProjectsProvider: ProjectsConnection],
+                           neonConnected: Bool) -> (available: Bool, activityTabs: Bool) {
+        // The legacy pane always offers Activity and Repos, and its tray item remains
+        // available during a failed read so cached data and manual refresh stay reachable.
+        guard neonConnected else {
+            return ((github != .missing && github != .checking) || connections.values.contains(where: \.canDisconnect), true)
+        }
+        if case .connected = github { return (true, true) }
+        let activityTabs = connections.values.contains {
             switch $0 {
             case .connected, .partial: !$0.needsTokenAction
             case .checking, .disconnected, .failed: false
             }
         }
+        return (true, activityTabs)
     }
 
     func sourceState(_ source: ProjectsSource, now: Date) -> ProjectsSourceState {
