@@ -39,7 +39,10 @@ enum NeonQuota {
         var transferBytes: Double?
         var computeSeconds: Double?
         var cycle: Cycle?
+        /// Time of the displayed quota data, even when a newer attempt fails.
         var readAt: Date?
+        var lastReadFailed = false
+        var lastAttemptAt: Date? = nil
     }
 
     struct Snapshot: Equatable, Sendable {
@@ -252,12 +255,20 @@ enum NeonQuota {
             .map { $0.0 }
     }
 
+    /// The project with the least quota left in an unexpired cycle.
     static func worst(_ projects: [Project], now: Date) -> (Project, Meter)? {
-        let ranked = projects.compactMap { project -> (Project, Meter)? in
-            guard let meter = highestMeter(of: project, now: now) else { return nil }
-            return (project, meter)
+        var worst: (Project, Meter)?
+        for project in projects where freshness(project, now: now) != .cycleEnded {
+            for metric in Metric.allCases {
+                guard let candidate = meter(metric, of: project, now: now), let fraction = candidate.fraction else { continue }
+                if let (currentProject, currentMeter) = worst, let currentFraction = currentMeter.fraction {
+                    if fraction < currentFraction { continue }
+                    if fraction == currentFraction && !nameRanksBefore(project, currentProject) { continue }
+                }
+                worst = (project, candidate)
+            }
         }
-        return ranked.min { ranksBefore(($0.0, $0.1), ($1.0, $1.1)) }
+        return worst
     }
 
     private static func highestMeter(of project: Project, now: Date) -> Meter? {
@@ -274,9 +285,13 @@ enum NeonQuota {
             return (lhs.1?.level.rawValue ?? -1) > (rhs.1?.level.rawValue ?? -1)
         }
         if lhs.1?.fraction != rhs.1?.fraction { return (lhs.1?.fraction ?? -1) > (rhs.1?.fraction ?? -1) }
-        let name = lhs.0.name.localizedStandardCompare(rhs.0.name)
+        return nameRanksBefore(lhs.0, rhs.0)
+    }
+
+    private static func nameRanksBefore(_ lhs: Project, _ rhs: Project) -> Bool {
+        let name = lhs.name.localizedStandardCompare(rhs.name)
         if name != .orderedSame { return name == .orderedAscending }
-        return lhs.0.id < rhs.0.id
+        return lhs.id < rhs.id
     }
 
     static func barItem(_ snapshot: Snapshot?, now: Date) -> BarItem? {

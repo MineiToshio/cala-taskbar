@@ -29,6 +29,7 @@ enum NeonQuotaReader {
     enum Outcome: Equatable, Sendable {
         case success(NeonQuota.Snapshot, tool: Tool)
         case failure(NeonProblem)
+        case incomplete(NeonQuota.Snapshot, tool: Tool, problem: NeonProblem)
         case cancelled
     }
 
@@ -113,7 +114,7 @@ enum NeonQuotaReader {
             guard let cwd = ToolProcess.makeWorkingDirectory() else { return .failure(.unexpected) }
             defer { try? FileManager.default.removeItem(atPath: cwd) }
 
-            func execute(_ command: Command) throws -> Data {
+            func execute(_ command: Command, willRun: () -> Void = {}) throws -> Data {
                 try checkCancellation()
                 let remaining = deadline - uptime()
                 guard remaining > 0 else { throw NeonProblem.timeout }
@@ -125,6 +126,7 @@ enum NeonQuotaReader {
                 environment["NO_COLOR"] = "1"
                 let task = ToolCommand(executable: tool.path, arguments: args, timeout: min(30, remaining),
                                        stdoutLimit: 4 * 1024 * 1024)
+                willRun()
                 let output = runner.run(task, environment: environment, cwd: cwd, isCancelled: isCancelled)
                 try checkCancellation()
                 guard output.stdoutComplete else { throw NeonProblem.unexpected }
@@ -144,7 +146,11 @@ enum NeonQuotaReader {
                 orgData = try execute(.organizations)
             }
             let orgs = try NeonQuota.organizations(orgData)
-            let previousByOrg = Dictionary(grouping: previous?.projects ?? [], by: \.orgID)
+            let previousProjects = previous?.projects ?? []
+            let previousByOrg = Dictionary(grouping: previousProjects, by: \.orgID)
+            let previousByID = Dictionary(previousProjects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+            var confirmed = Set<String>()
+            var unconfirmed: [(project: NeonQuota.Project, org: NeonQuota.Organization)] = []
             var projects: [NeonQuota.Project] = []
             var pending: [(index: Int, entry: NeonQuota.ListedProject, org: NeonQuota.Organization)] = []
             var unreadOrgs = 0
@@ -163,39 +169,50 @@ enum NeonQuotaReader {
                 }
             }
 
+            func retained(_ previous: NeonQuota.Project, in org: NeonQuota.Organization) -> NeonQuota.Project {
+                var project = previous
+                let plan = NeonQuota.plan(project: nil, organization: org.plan)
+                project.plan = plan == .free && previous.readAt != nil && previous.plan != .free ? .unknown : plan
+                project.orgID = org.id
+                project.orgName = org.name
+                project.lastReadFailed = true
+                return project
+            }
+
             for org in orgs {
-                let previousProjects = previousByOrg[org.id] ?? []
                 let listed: [NeonQuota.ListedProject]
                 do {
                     listed = try NeonQuota.projectList(execute(.projects(orgID: org.id)))
                 } catch {
                     try notePartial(error)
                     unreadOrgs += 1
-                    projects.append(contentsOf: previousProjects)
+                    unconfirmed += (previousByOrg[org.id] ?? []).map { ($0, org) }
                     continue
                 }
                 if listed.isEmpty { readAny = true }
-                let previousByID = Dictionary(previousProjects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
-                for entry in listed {
+                for entry in listed where confirmed.insert(entry.id).inserted {
                     let plan = NeonQuota.plan(project: nil, organization: org.plan)
-                    var fallback = previousByID[entry.id] ?? NeonQuota.Project(
+                    let fallback = previousByID[entry.id].map { retained($0, in: org) } ?? NeonQuota.Project(
                         id: entry.id, name: entry.name, orgID: org.id, orgName: org.name, plan: plan,
-                        transferBytes: nil, computeSeconds: nil, cycle: nil, readAt: nil
+                        transferBytes: nil, computeSeconds: nil, cycle: nil, readAt: nil, lastReadFailed: true
                     )
-                    fallback.plan = plan
                     pending.append((projects.count, entry, org))
                     projects.append(fallback)
                 }
             }
-            // Share the time budget across organizations, keeping list order for equal ages.
+            for (project, org) in unconfirmed where confirmed.insert(project.id).inserted {
+                projects.append(retained(project, in: org))
+            }
+            // Keep the attempt time even when every command failed. A timeout goes to the
+            // back of the queue instead of repeatedly outranking projects we never reached.
             pending.sort {
-                let lhs = projects[$0.index].readAt ?? .distantPast
-                let rhs = projects[$1.index].readAt ?? .distantPast
+                let lhs = projects[$0.index].lastAttemptAt ?? projects[$0.index].readAt ?? .distantPast
+                let rhs = projects[$1.index].lastAttemptAt ?? projects[$1.index].readAt ?? .distantPast
                 return lhs == rhs ? $0.index < $1.index : lhs < rhs
             }
             for (index, entry, org) in pending {
                 do {
-                    let data = try execute(.project(id: entry.id))
+                    let data = try execute(.project(id: entry.id)) { projects[index].lastAttemptAt = now() }
                     projects[index] = try NeonQuota.project(data, listed: entry, org: org, readAt: now())
                     readAny = true
                 } catch {
@@ -204,9 +221,10 @@ enum NeonQuotaReader {
                 }
             }
             try checkCancellation()
-            if !readAny, let firstFailure { return .failure(firstFailure) }
-            return .success(.init(projects: projects, orgCount: orgs.count, unreadProjects: unreadProjects,
-                                  unreadOrgs: unreadOrgs, readAt: now()), tool: tool)
+            let snapshot = NeonQuota.Snapshot(projects: projects, orgCount: orgs.count, unreadProjects: unreadProjects,
+                                              unreadOrgs: unreadOrgs, readAt: readAny ? now() : previous?.readAt ?? now())
+            if !readAny, let firstFailure { return .incomplete(snapshot, tool: tool, problem: firstFailure) }
+            return .success(snapshot, tool: tool)
         } catch is CancellationError {
             return .cancelled
         } catch {

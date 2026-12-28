@@ -268,6 +268,7 @@ from pathlib import Path
 
 app = Path("Sources/Cala/main.swift").read_text()
 relaunch = Path("Sources/Cala/Lifecycle.swift").read_text().split("enum Relaunch {", 1)[1]
+hook = next(line for line in app.splitlines() if line.strip() == "ProjectsService.shared.neon.shutdown()")
 quit = "    func applicationShouldTerminate(" + app.split("    func applicationShouldTerminate(", 1)[1].split("    func applicationWillTerminate(", 1)[0]
 source = "        let source = DispatchSource.makeSignalSource(signal: SIGTERM" + app.split("        let source = DispatchSource.makeSignalSource(signal: SIGTERM", 1)[1].split("        source.resume()\n", 1)[0]
 update = "    static func quitForUpdate() {" + relaunch.split("    static func quitForUpdate() {", 1)[1].split("\n    }\n", 1)[0] + "\n    }\n"
@@ -277,6 +278,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {{
     private var terminationSource: DispatchSourceSignal?
     private var quitLimit: Timer?
 {quit}
+    @MainActor func shutdownNeonForCheck() {{
+{hook}
+    }}
     func installSignalSource() {{
 {source}        source.resume()
     }}
@@ -286,11 +290,18 @@ enum Relaunch {{
 {update}}}
 """)
 PY
-swiftc -module-cache-path "${CALA_MODULE_CACHE:-$out/modules}" -o "$out/cala-quit" "$out/QuitCode.swift" Checks/Quit/main.swift
+{
+    print 'import Foundation'
+    /usr/bin/sed -n '/^struct ToolCommand:/,/^}$/p' Sources/Cala/CleanupSource.swift
+} > "$out/ToolCommand.swift"
+swiftc -module-cache-path "${CALA_MODULE_CACHE:-$out/modules}" -o "$out/cala-quit" \
+    "$out/QuitCode.swift" "$out/ToolCommand.swift" Sources/Cala/ToolProcess.swift Checks/Quit/main.swift
 quits() { # mode, expected result: a hang prints "still running"
-    local result=$("$out/cala-quit" "$1")
+    local result=$("$out/cala-quit" "$1" "$out/$1.ready")
     [[ "$result" == "$2" ]] || { print -u2 "FAIL quit: $1: $result"; exit 1; }
 }
+quits neon-cleanup "neon-stopped"
+print "PASS the extracted cleanup hook stops an in-flight Neon group synchronously"
 quits save-stuck-quit "quit unsaved"
 quits save-stuck-update "update unsaved"
 quits save-stuck-signal "quit unsaved"
@@ -299,3 +310,6 @@ quits save-ends-signal "quit saved"
 quits modal-signal "quit saved"
 quits modal-loop-signal "quit saved"
 print "PASS quitting waits for an account being saved, never without a limit"
+quits neon-quit "quit saved neon-stopped"
+quits save-stuck-neon-signal "quit unsaved neon-stopped"
+print "PASS an in-flight Neon group is stopped synchronously during quit"

@@ -4,8 +4,9 @@ import Foundation
 enum NeonQuotaNotifier {
     static let deliver: NeonQuotaStore.Deliver = { alert, isCurrent, done in
         CalaNotifications.authorized(unavailable: { done(false) }) { center in
-            guard isCurrent(), let message = message(for: alert) else { done(false); return }
-            CalaNotifications.deliver(center, id: alert.notificationID, title: message.title, body: message.body,
+            guard isCurrent(), let latest = ProjectsService.shared.neon.currentAlert(for: alert),
+                  let message = message(for: latest) else { done(false); return }
+            CalaNotifications.deliver(center, id: latest.notificationID, title: message.title, body: message.body,
                                       completion: done)
         }
     }
