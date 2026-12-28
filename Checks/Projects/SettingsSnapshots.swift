@@ -72,8 +72,59 @@ enum ProjectsSettingsSnapshots {
     static func run(output: URL) throws {
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         appLanguageOverride = "es"
+        try captureNeonTray(output.appendingPathComponent("neon/tray"))
         for fixture in fixtures { try capture(fixture, output) }
         try captureNeon(output)
+    }
+
+    private static func captureNeonTray(_ output: URL) throws {
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        let store = ConfigStore.shared
+        let model = TaskbarModel(store: store, run: ModuleCancellation())
+        model.batt = (75, false, false)
+        model.btOn = true
+        let tray = TrayView(model: model)
+        let ids = [trayProjects, trayDocker, trayNeon, trayBT, trayBatt]
+        let now = Date()
+        ProjectsService.shared.publishFixture(ProjectsSnapshot(), now: now)
+
+        for (used, expectedPercent) in [(0.0, nil), (0.8, 20), (0.95, 5)] as [(Double, Int?)] {
+            let project = NeonQuota.Project(id: "fixture", name: "Fixture", orgID: "fixture", orgName: "Fixture",
+                                            plan: .free, transferBytes: NeonQuota.transferLimit * used,
+                                            computeSeconds: nil, readAt: now)
+            NeonQuotaStore.shared.publishFixture(
+                .init(projects: [project], orgCount: 1, unreadProjects: 0, unreadOrgs: 0, readAt: now), now: now)
+            precondition(NeonQuotaStore.shared.bar?.leftPercent == expectedPercent)
+            let state = expectedPercent.map { "\($0)-percent" } ?? "no-percent"
+
+            for dark in [false, true] {
+                let theme = BarTheme.named(dark ? "graphite" : "snow")
+                let strip = HStack(spacing: 0) {
+                    ForEach(ids, id: \.self) { id in
+                        if id == trayDocker {
+                            tray.cell(nil, id: id, text: nil, custom: AnyView(DockerTrayMark(state: .running(2), showCount: true)))
+                        } else {
+                            tray.cell(nil, id: id, text: nil, custom: AnyView(TrayItemFace(id: id, model: model)))
+                        }
+                    }
+                }
+                .frame(height: store.barHeight)
+                .background(theme.background)
+                .overlay(alignment: .top) { Rectangle().fill(Color.primary.opacity(0.12)).frame(height: 0.5) }
+                .environment(\.colorScheme, dark ? .dark : .light)
+                for scale in [1, 2] {
+                    let name = "tray-\(dark ? "dark" : "light")-\(state)@\(scale)x"
+                    let renderer = ImageRenderer(content: strip)
+                    renderer.scale = CGFloat(scale)
+                    guard let image = renderer.cgImage,
+                          let data = NSBitmapImageRep(cgImage: image).representation(using: .png, properties: [:]) else {
+                        throw SnapshotError(description: "\(name): no PNG representation")
+                    }
+                    try data.write(to: output.appendingPathComponent(name + ".png"))
+                    print("fixture=\(name) size=\(image.width)x\(image.height)")
+                }
+            }
+        }
     }
 
     struct NeonVariant {

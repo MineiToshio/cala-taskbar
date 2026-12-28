@@ -171,7 +171,7 @@ struct NeonPane: View {
 
     private func header(now: Date) -> some View {
         HStack(spacing: 7) {
-            NeonMark()
+            NeonMark(size: 13).flyoutSecondary()
             Text(TrayItems.neon.title).font(.system(size: 14, weight: .semibold))
                 .accessibilityAddTraits(.isHeader)
             Spacer(minLength: 0)

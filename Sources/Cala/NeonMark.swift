@@ -2,38 +2,31 @@ import SwiftUI
 
 struct NeonMark: View {
     var size: CGFloat = 14
-    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
-        NeonLogomark().fill(scheme == .dark ? Color.white : Color.black)
+        NeonCenterline()
+            .stroke(.foreground, style: StrokeStyle(lineWidth: size * 1.25 / 14, lineCap: .round, lineJoin: .round))
             .frame(width: size, height: size)
             .accessibilityHidden(true)
     }
 }
 
-private struct NeonLogomark: Shape {
+private struct NeonCenterline: Shape {
     func path(in rect: CGRect) -> Path {
-        // Both monochrome logomarks at neon.com/brand use this path in a 64 × 64 viewBox.
+        // Trace the midpoints between the inner and outer edges of the Neon mark's 64 × 64 artwork.
+        let scale = min(rect.width, rect.height) / 64
+        func point(_ x: CGFloat, _ y: CGFloat) -> CGPoint {
+            CGPoint(x: rect.midX + (x - 31.5) * scale, y: rect.midY + (y - 31.78) * scale)
+        }
+
         var path = Path()
-        path.move(to: CGPoint(x: 63, y: 0.0177909))
-        path.addLine(to: CGPoint(x: 63, y: 63.5526))
-        path.addLine(to: CGPoint(x: 38.4178, y: 42.2501))
-        path.addLine(to: CGPoint(x: 38.4178, y: 63.5526))
-        path.addLine(to: CGPoint(x: 0, y: 63.5526))
-        path.addLine(to: CGPoint(x: 0, y: 0))
+        path.move(to: point(34.56, 59.70))
+        path.addLine(to: point(3.86, 59.70))
+        path.addLine(to: point(3.86, 3.86))
+        path.addLine(to: point(59.14, 3.87))
+        path.addLine(to: point(59.14, 55.30))
+        path.addLine(to: point(34.56, 33.79))
         path.closeSubpath()
-
-        path.move(to: CGPoint(x: 7.72251, y: 55.8389))
-        path.addLine(to: CGPoint(x: 30.6953, y: 55.8389))
-        path.addLine(to: CGPoint(x: 30.6953, y: 25.3238))
-        path.addLine(to: CGPoint(x: 55.2779, y: 47.0476))
-        path.addLine(to: CGPoint(x: 55.2779, y: 7.72922))
-        path.addLine(to: CGPoint(x: 7.72251, y: 7.71559))
-        path.closeSubpath()
-
-        let side = min(rect.width, rect.height)
-        let scale = side / 64
-        return path.applying(CGAffineTransform(a: scale, b: 0, c: 0, d: scale,
-                                               tx: rect.midX - side / 2, ty: rect.midY - side / 2))
+        return path
     }
 }

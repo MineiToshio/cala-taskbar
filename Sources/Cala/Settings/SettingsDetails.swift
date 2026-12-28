@@ -46,7 +46,7 @@ enum SettingsDetail: String, Identifiable {
         case .usage: Image(systemName: TrayItems.usage.symbol)
         case .user: Image(systemName: TrayItems.user.symbol)
         case .github: Image(systemName: "chevron.left.forwardslash.chevron.right")
-        case .neon: NeonMark()
+        case .neon: NeonMark(size: 13)
         case .vercel: Image(systemName: "triangle.fill")
         case .sentry: Image(systemName: "exclamationmark.triangle")
         }
