@@ -97,7 +97,7 @@ enum ProjectsSettingsSnapshots {
     private static func captureNeon(_ output: URL) throws {
         let now = Date()
         let store = ConfigStore.shared
-        let neon = ProjectsService.shared.neon
+        let neon = NeonQuotaStore.shared
         let pageFixture = SettingsSnapshot(modules: .init(bar: true, switcher: true, tray: true, zones: true),
                                            layouts: .init(layouts: []), mail: MailService.snapshot())
         let projects = (1...5).map {
@@ -108,7 +108,7 @@ enum ProjectsSettingsSnapshots {
         let states: [(name: String, connected: Bool, tool: String?, problem: NeonProblem?)] = [
             ("no-cli", false, nil, nil), ("cli-installed", false, "neon", nil), ("connecting", false, "neonctl", nil),
             ("connected", true, "neonctl", nil), ("session-expired", true, "neonctl", .signedOut),
-            ("no-node", true, "neonctl", .nodeMissing), ("projects-hidden", true, "neonctl", nil),
+            ("no-node", true, "neonctl", .nodeMissing), ("neon-hidden", true, "neonctl", nil),
             ("cli-removed", true, nil, .toolMissing), ("outdated-node", true, "neon", .nodeOutdated),
             ("checking-cli", false, nil, nil), ("disconnected", false, "neonctl", nil),
             ("connect-rate-limited", false, "neon", .rateLimited)
@@ -116,8 +116,9 @@ enum ProjectsSettingsSnapshots {
         for variant in NeonVariant.all {
             let directory = try variant.directory(in: output)
             appLanguageOverride = variant.language
+            store.config.theme = variant.dark ? "system" : "snow"
             for state in states {
-                store.config.trayLayout[trayProjects] = (state.name == "projects-hidden" ? TrayPlace.hidden : .bar).rawValue
+                store.config.trayLayout[trayNeon] = (state.name == "neon-hidden" ? TrayPlace.hidden : .bar).rawValue
                 neon.publishFixture(state.connected ? snapshot : nil, now: now, connected: state.connected,
                                     problem: state.problem, toolName: state.tool, connecting: state.name == "connecting",
                                     checked: state.name != "checking-cli")
@@ -127,6 +128,14 @@ enum ProjectsSettingsSnapshots {
                     .frame(width: 640)
                     .background(Color(nsColor: .windowBackgroundColor))
                 _ = try captureView(page, name: "settings-" + state.name, output: directory, appearance: variant.appearance)
+                if state.name == "neon-hidden" {
+                    let tray = TrayPane(store: store, mail: pageFixture.mail, open: { _ in })
+                        .environment(\.settingsSnapshot, pageFixture)
+                        .padding(34)
+                        .frame(width: 640)
+                        .background(Color(nsColor: .windowBackgroundColor))
+                    _ = try captureView(tray, name: "settings-tray-neon-hidden", output: directory, appearance: variant.appearance)
+                }
             }
         }
     }

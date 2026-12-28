@@ -131,7 +131,7 @@ struct FlyoutView: View {
     @ObservedObject var fm: FlyoutModel
     @ObservedObject var model: TaskbarModel
     let fitAfterInteraction: () -> Void
-    let projectsDidMeasure: (Int) -> Void
+    let scrollPaneDidMeasure: (Int) -> Void
     let onTrayFrames: ([String: CGRect]) -> Void
     private let inset: CGFloat = 18
 
@@ -171,7 +171,8 @@ struct FlyoutView: View {
             case trayServers: ServersPane(availableHeight: paneBudget)
             case trayProjects:
                 ProjectsPane(availableHeight: paneBudget, fitAfterInteraction: fitAfterInteraction,
-                             didMeasure: { projectsDidMeasure(token) }, vercelRoute: $fm.vercelRoute)
+                             didMeasure: { scrollPaneDidMeasure(token) }, vercelRoute: $fm.vercelRoute)
+            case trayNeon: NeonPane(availableHeight: paneBudget, didMeasure: { scrollPaneDidMeasure(token) })
             case trayTasks: TasksPane(availableHeight: paneBudget)
             // The System layout already reserves its own outer padding and the More row.
             case traySystem: SystemPane(maxHeight: Int(min(CGFloat(SystemPanelLayout.maxHeight), fm.availableHeight, fm.roomAboveBar)))
@@ -212,7 +213,7 @@ struct FlyoutView: View {
         if fm.kind == trayMore { return nil }
         if fm.kind == trayMusic && fm.musicPlayerOpen { return 392 }
         if fm.kind == traySystem { return CGFloat(SystemPanelLayout.width) }
-        return fm.kind.hasPrefix("__t_usage_") || [trayClock, trayDisk, trayDocker, trayServers, trayProjects, trayMail, trayTasks].contains(fm.kind) ? 380 : 316
+        return fm.kind.hasPrefix("__t_usage_") || [trayClock, trayDisk, trayDocker, trayServers, trayProjects, trayNeon, trayMail, trayTasks].contains(fm.kind) ? 380 : 316
     }
 }
 
@@ -433,7 +434,7 @@ final class FlyoutController {
     private var retainedHeight: CGFloat = 0
     private var fittedKind: String?
     private var firstFitCompletedFor: Int?
-    private var projectsMeasuredFor: Int?
+    private var scrollPaneMeasuredFor: Int?
     private var shrinkUntil: TimeInterval = 0
     private var resizeTimer: Timer?
     private var resizeTarget: NSRect?
@@ -474,9 +475,9 @@ final class FlyoutController {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         host = NSHostingView(rootView: FlyoutView(fm: fm, model: model,
             fitAfterInteraction: { [weak self] in self?.fitAfterInteraction() },
-            projectsDidMeasure: { [weak self] token in
+            scrollPaneDidMeasure: { [weak self] token in
                 guard let self, token == self.fm.token else { return }
-                self.projectsMeasuredFor = token
+                self.scrollPaneMeasuredFor = token
                 self.queueRefit()
             },
             onTrayFrames: { [weak self] in self?.trayFrames = $0 }))
@@ -714,9 +715,9 @@ final class FlyoutController {
         let s = host.fittingSize
         let sameKind = fittedKind == fm.kind
         fittedKind = fm.kind
-        // Projects first lays out an estimated scroll height, then reports its measured rows.
+        // These panes first lay out an estimated scroll height, then report their measured rows.
         let opening = firstFitCompletedFor != fm.token
-        if isVisible && (fm.kind != trayProjects || projectsMeasuredFor == fm.token) {
+        if isVisible && (![trayProjects, trayNeon].contains(fm.kind) || scrollPaneMeasuredFor == fm.token) {
             firstFitCompletedFor = fm.token
         }
         var height = s.height

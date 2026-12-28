@@ -108,11 +108,11 @@ tray = (root / "Settings/TraySettings.swift").read_text()
 tray_routes = tray.split("private func detailForItem", 1)[1].split("private func itemCaption", 1)[0]
 expected_tray_routes = {
     "traySystem": "cpuMemory", "trayDisk": "disk", "trayWeather": "weather", "trayMusic": "music",
-    "trayProjects": "projects",
+    "trayProjects": "projects", "trayNeon": "neon",
     "trayMail": "mail", "trayTasks": "tasks", "trayUsage": "usage", "trayUser": "user",
 }
 if dict(re.findall(r"case (\w+): \.(\w+)", tray_routes)) != expected_tray_routes:
-    fail("expected all nine configurable Tray items to open their detail pages")
+    fail("expected all ten configurable Tray items to open their detail pages")
 if not re.search(r"case \.user: LoginFocusSetting\(\)", details):
     fail("the User detail page must contain the login-focus setting")
 login_focus = details.split("private struct LoginFocusSetting", 1)[1].split("private var row:", 1)[0]
@@ -129,7 +129,7 @@ if re.search(r"\b(LoginFocusSetting|userRowHeight)\b", tray) or re.search(r"\btr
     fail("User must use the same Tray row layout as the other items")
 if not re.search(r"case \.neon: NeonSettings\(store: store\)", details):
     fail("the Neon detail page must open Neon Settings")
-print("PASS settings audit: 8 integration detail routes and 9 Tray detail routes, including User")
+print("PASS settings audit: 8 integration detail routes and 10 Tray detail routes, including Neon and User")
 layout = (root / "TrayLayout.swift").read_text()
 for item in ("Weather", "Music"):
     if not re.search(rf'TrayItemInfo\(id: tray{item},[^\n]*\n[^\n]*defaultPlace: \.hidden\)', layout):

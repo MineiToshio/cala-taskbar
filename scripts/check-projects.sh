@@ -36,6 +36,11 @@ if /usr/bin/grep -nE '"(create|update|delete|recover|login|auth|api|psql)"' Sour
     exit 1
 fi
 
+if /usr/bin/grep -niE '\bneon\w*' Sources/Cala/{ProjectsCore,ProjectsService,ProjectsViews,Settings/ProjectsSettings}.swift; then
+    print -u2 'FAIL Neon must run separately from Projects'
+    exit 1
+fi
+
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 swiftc -O -module-cache-path "${CALA_MODULE_CACHE:-$out/modules}" -o "$out/cala-projects" "${core[@]}" Checks/Projects/main.swift

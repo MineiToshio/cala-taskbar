@@ -13,6 +13,8 @@ extension NeonQuotaPreferences where Self == ConfigStore {
 
 @MainActor
 final class NeonQuotaStore: ObservableObject {
+    static let shared = NeonQuotaStore()
+
     typealias Deliver = @MainActor (_ alert: NeonQuota.Alert,
                                     _ isCurrent: @escaping @MainActor () -> Bool,
                                     _ done: @escaping @MainActor (Bool) -> Void) -> Void
@@ -213,7 +215,7 @@ final class NeonQuotaStore: ObservableObject {
     }
 
     private func readIfIdle(_ kind: ReadKind) {
-        guard !shuttingDown else { return }
+        guard !shuttingDown, config.config.place(trayNeon) != .hidden else { return }
         if let worker {
             // Keep the slot until the cancelled task and its process group have finished.
             if worker.isCancelled {
@@ -245,7 +247,11 @@ final class NeonQuotaStore: ObservableObject {
             guard let self else { return }
             worker = nil
             if generation == id {
-                apply(result, kind: kind, elapsed: ProcessInfo.processInfo.systemUptime - startedUptime)
+                if config.config.place(trayNeon) != .hidden {
+                    apply(result, kind: kind, elapsed: ProcessInfo.processInfo.systemUptime - startedUptime)
+                } else {
+                    lastAttempt = nil
+                }
                 connecting = false
                 refreshing = false
             }
@@ -336,7 +342,8 @@ final class NeonQuotaStore: ObservableObject {
             guard let self, pendingAlerts[alert.key] == delivery else { return }
             pendingAlerts[alert.key] = nil
             if delivered { recordDelivery(sent) }
-            guard active, connected, config.config.neonNotify, let snapshot else { return }
+            guard active, connected, config.config.place(trayNeon) != .hidden,
+                  config.config.neonNotify, let snapshot else { return }
             let plan = NeonQuota.planAlerts(snapshot, records: records ?? [:], now: now())
             if let pending = plan.alerts.first(where: {
                 $0.key == alert.key && ($0.level != alert.level || !NeonQuota.sameCycle($0.cycleEnd, alert.cycleEnd))
@@ -347,7 +354,8 @@ final class NeonQuotaStore: ObservableObject {
     }
 
     func currentAlert(for offer: NeonQuota.Alert) -> NeonQuota.Alert? {
-        guard connected, config.config.neonNotify, let snapshot else { return nil }
+        guard active, connected, config.config.place(trayNeon) != .hidden,
+              config.config.neonNotify, let snapshot else { return nil }
         return NeonQuota.planAlerts(snapshot, records: records ?? [:], now: now()).alerts.first {
             $0.key == offer.key && $0.level == offer.level && NeonQuota.sameCycle($0.cycleEnd, offer.cycleEnd)
         }

@@ -23,7 +23,7 @@ let upgradedHidden = upgraded.orderedTrayIDs.filter { upgraded.place($0) == .hid
 expect("New widgets appear once in Hidden alongside items hidden before the upgrade",
        upgradedHidden, [trayWeather, trayWifi, trayMusic])
 expect("Adding widgets preserves the previous tray order",
-       upgraded.orderedTrayIDs.filter { $0 != trayWeather && $0 != trayMusic }, upgraded.trayOrder)
+       upgraded.orderedTrayIDs.filter { ![trayWeather, trayMusic, trayNeon].contains($0) }, upgraded.trayOrder)
 guard upgraded.barTrayIDs.first == trayUser, upgraded.moreTrayIDs.first == trayDisk else {
     fatalError("FAIL adding widgets must preserve the saved bar and More placements")
 }
@@ -160,7 +160,7 @@ func expectServices(_ name: String, _ actual: Set<TrayService>, _ expected: Set<
     print("PASS \(name)")
 }
 
-let placeable = [trayKB, trayWifi, trayBT, trayBright, trayVol, trayUsage, traySystem, trayDisk, trayWeather, trayMusic, trayDocker, trayServers, trayProjects, trayMail,
+let placeable = [trayKB, trayWifi, trayBT, trayBright, trayVol, trayUsage, traySystem, trayDisk, trayWeather, trayMusic, trayDocker, trayServers, trayProjects, trayNeon, trayMail,
                  trayTasks, trayBatt, trayUser, trayDownloads, trayTrash]
 func shown(hiding hidden: Set<String>, more: Set<String> = []) -> Set<String> {
     TrayServicePlan.visibleItems(placeable) { hidden.contains($0) ? .hidden : (more.contains($0) ? .more : .bar) }
@@ -169,8 +169,8 @@ let everything = Set(TrayService.allCases)
 
 expectServices("Every service runs when every item is shown and the welcome is done",
                TrayServicePlan.wanted(visible: shown(hiding: []), welcomeDone: true), everything)
-expectServices("Usage, mail, tasks, Projects and Music wait for the welcome",
-               TrayServicePlan.wanted(visible: shown(hiding: []), welcomeDone: false), everything.subtracting([.usage, .mail, .tasks, .projects, .music]))
+expectServices("Usage, Mail, Tasks, Projects, Neon and Music wait for the welcome",
+               TrayServicePlan.wanted(visible: shown(hiding: []), welcomeDone: false), everything.subtracting([.usage, .mail, .tasks, .projects, .neon, .music]))
 expectServices("Hiding Tasks stops only tasks",
                TrayServicePlan.wanted(visible: shown(hiding: [trayTasks]), welcomeDone: true), everything.subtracting([.tasks]))
 expectServices("Hiding Mail stops only mail",
@@ -181,6 +181,11 @@ expectServices("Hiding Local servers stops only the port scan",
                TrayServicePlan.wanted(visible: shown(hiding: [trayServers]), welcomeDone: true), everything.subtracting([.servers]))
 expectServices("Hiding Projects stops only projects",
                TrayServicePlan.wanted(visible: shown(hiding: [trayProjects]), welcomeDone: true), everything.subtracting([.projects]))
+expectServices("Hiding Neon stops only Neon",
+               TrayServicePlan.wanted(visible: shown(hiding: [trayNeon]), welcomeDone: true), everything.subtracting([.neon]))
+expectServices("Neon runs in More even when Projects is hidden",
+               TrayServicePlan.wanted(visible: shown(hiding: Set(placeable).subtracting([trayNeon]), more: [trayNeon]),
+                                      welcomeDone: true), [.calendar, .neon])
 expectServices("Hiding Docker stops only docker",
                TrayServicePlan.wanted(visible: shown(hiding: [trayDocker]), welcomeDone: true), everything.subtracting([.docker]))
 expectServices("Docker in More keeps its service",
@@ -193,7 +198,7 @@ expectServices("Hiding every placeable item keeps only the clock's calendar",
                TrayServicePlan.wanted(visible: shown(hiding: Set(placeable)), welcomeDone: true), [.calendar])
 expectServices("Hiding Wi-Fi, Battery, CPU and Disk stops their services",
                TrayServicePlan.wanted(visible: shown(hiding: [trayWifi, trayBatt, traySystem, trayDisk]), welcomeDone: true),
-               [.weather, .music, .docker, .servers, .projects, .usage, .mail, .tasks, .calendar])
+               [.weather, .music, .docker, .servers, .projects, .neon, .usage, .mail, .tasks, .calendar])
 expectServices("Weather in the bar runs its own service",
                TrayServicePlan.wanted(visible: [trayWeather], welcomeDone: true), [.weather])
 let onlyWeather = Set(placeable).subtracting([trayWeather])

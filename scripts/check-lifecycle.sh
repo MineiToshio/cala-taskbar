@@ -268,7 +268,7 @@ from pathlib import Path
 
 app = Path("Sources/Cala/main.swift").read_text()
 relaunch = Path("Sources/Cala/Lifecycle.swift").read_text().split("enum Relaunch {", 1)[1]
-hook = next(line for line in app.splitlines() if line.strip() == "ProjectsService.shared.neon.shutdown()")
+hook = next(line for line in app.splitlines() if line.strip() == "NeonQuotaStore.shared.shutdown()")
 quit = "    func applicationShouldTerminate(" + app.split("    func applicationShouldTerminate(", 1)[1].split("    func applicationWillTerminate(", 1)[0]
 source = "        let source = DispatchSource.makeSignalSource(signal: SIGTERM" + app.split("        let source = DispatchSource.makeSignalSource(signal: SIGTERM", 1)[1].split("        source.resume()\n", 1)[0]
 update = "    static func quitForUpdate() {" + relaunch.split("    static func quitForUpdate() {", 1)[1].split("\n    }\n", 1)[0] + "\n    }\n"

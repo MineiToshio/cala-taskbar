@@ -173,7 +173,7 @@ Settings → Tray → Projects (connections are under Integrations).
 | `projectsPinned` | object | `{}` | Lowercased GitHub login → sorted list of pinned item ids. Written by the pin button |
 | `projectsSnoozed` | object | `{}` | Lowercased GitHub login → (item id → date it was snoozed until). Written by Snooze and Undo |
 
-Settings → Integrations → Neon.
+Settings → Integrations → Neon connects the account and manages alerts. Settings → Tray controls the Neon icon’s placement through `trayLayout` and `trayOrder`. Hidden pauses readings and alerts.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|

@@ -22,7 +22,7 @@ struct NeonSettingsCard: View {
     let status: Status
     let toolName: String?
     let toolChecked: Bool
-    let projectsHidden: Bool
+    let neonHidden: Bool
     var trayEnabled = true
     var refreshing = false
     let connect: () -> Void
@@ -73,14 +73,15 @@ struct NeonSettingsCard: View {
                         Button(tx("Connect", "Conectar"), action: connect)
                             .buttonStyle(.borderedProminent)
                             .settingsPointer()
+                            .disabled(neonHidden)
                     }
                 } else {
                     Text(tx("Looking for Neon CLI…", "Buscando Neon CLI…"))
                         .foregroundStyle(.secondary)
                 }
-                if projectsHidden {
-                    Label(tx("Projects is hidden in the tray, so Cala pauses automatic updates. Connect still reads your usage once.",
-                             "Proyectos está oculto en la bandeja y Cala pausa las actualizaciones automáticas. Conectar lee tu consumo una vez."),
+                if neonHidden {
+                    Label(tx("Neon is hidden in the tray. Cala pauses readings and alerts.",
+                             "Neon está oculto en la bandeja. Cala pone en pausa las lecturas y los avisos."),
                           systemImage: "eye.slash")
                         .foregroundStyle(.secondary)
                 }
@@ -154,7 +155,7 @@ struct NeonSettingsCard: View {
             Button(tx("Check now", "Comprobar ahora"), action: check)
                 .buttonStyle(.borderedProminent)
                 .settingsPointer()
-                .disabled(refreshing || projectsHidden || !trayEnabled)
+                .disabled(refreshing || neonHidden || !trayEnabled)
             if refreshing { ProgressView().controlSize(.mini).accessibilityLabel(NeonText.reading) }
             Button(tx("Disconnect", "Desconectar"), action: disconnect)
                 .settingsPointer()
@@ -188,7 +189,7 @@ struct NeonSettingsCard: View {
 
 struct NeonSettings: View {
     @ObservedObject var store: ConfigStore
-    @ObservedObject private var neon = ProjectsService.shared.neon
+    @ObservedObject private var neon = NeonQuotaStore.shared
     @ObservedObject private var permissions = PermissionCenter.shared
     @Environment(\.settingsSnapshot) private var snapshot
 
@@ -196,7 +197,7 @@ struct NeonSettings: View {
         let modules = snapshot?.modules ?? store.config.modules
         let connected = store.config.neonConnected
         NeonSettingsCard(status: status(connected: connected), toolName: neon.toolName, toolChecked: neon.toolChecked,
-                         projectsHidden: store.config.place(trayProjects) == .hidden,
+                         neonHidden: store.config.place(trayNeon) == .hidden,
                          trayEnabled: ModulePlan.effective(modules).tray, refreshing: neon.refreshing,
                          connect: neon.connect, disconnect: neon.disconnect, check: neon.refresh)
         .task { if snapshot == nil { neon.checkTool() } }

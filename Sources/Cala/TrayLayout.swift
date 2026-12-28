@@ -29,6 +29,8 @@ enum TrayItems {
     static let music = TrayItemInfo(id: trayMusic, englishTitle: "Music", spanishTitle: "Música",
                                     symbol: "music.note", defaultPlace: .hidden)
 
+    static let neon = TrayItemInfo(id: trayNeon, englishTitle: "Neon", symbol: "cylinder.split.1x2", defaultPlace: .bar)
+
     static let user = TrayItemInfo(id: trayUser, englishTitle: "User", spanishTitle: "Usuario",
                                    symbol: "person.crop.circle", defaultPlace: .more)
 
@@ -49,6 +51,7 @@ enum TrayItems {
                      defaultPlace: .bar),
         TrayItemInfo(id: trayProjects, englishTitle: "Projects", spanishTitle: "Proyectos",
                      symbol: "chevron.left.forwardslash.chevron.right", defaultPlace: .bar),
+        neon,
         TrayItemInfo(id: trayMail, englishTitle: "Mail", spanishTitle: "Correo", symbol: "envelope", defaultPlace: .bar),
         TrayItemInfo(id: trayTasks, englishTitle: "Tasks", spanishTitle: "Tareas", symbol: "checklist", defaultPlace: .bar),
         TrayItemInfo(id: trayBatt, englishTitle: "Battery", spanishTitle: "Batería", symbol: "battery.75", defaultPlace: .bar),

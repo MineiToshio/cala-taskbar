@@ -41,8 +41,7 @@ enum ProjectsSnapshots {
     static var appliedLayout: Layout?
 
     private enum Tab: String {
-        case activity = "Actividad", repos = "Repos", vercel = "Vercel", neon = "Neon"
-        case setup = ""
+        case activity = "Actividad", repos = "Repos", vercel = "Vercel"
         var title: String { self == .activity ? tx("Activity", "Actividad") : rawValue }
     }
     private enum Resize { case opening, settle, hold }
@@ -189,7 +188,8 @@ enum ProjectsSnapshots {
 
     #if !PROJECTS_BEFORE
     private static func captureNeon(model: TaskbarModel, now: Date, output: URL) throws {
-        let service = ProjectsService.shared
+        let neon = NeonQuotaStore.shared
+        let config = ConfigStore.shared
         let readAt = now.addingTimeInterval(-12 * 60)
         let end = now.addingTimeInterval(20 * 86_400)
         func project(_ name: String, transfer: Double?, compute: Double? = 149_400, plan: NeonQuota.Plan = .free,
@@ -217,7 +217,7 @@ enum ProjectsSnapshots {
         unread.cycle = nil
         var long = warning
         long.name = "fake-project-for-an-extraordinarily-long-import-and-reconciliation-pipeline-"
-            + "with-one-unbrokensegmentthatdoesnotfitinthewidthoftheprojectswindowevenwithoutspaces"
+            + "with-one-unbrokensegmentthatdoesnotfitinthewidthoftheneonwindowevenwithoutspaces"
         var unknown = project("fake-analytics", transfer: 1_500_000_000, compute: nil, plan: .unknown)
         unknown.cycle = nil
         let fixtures: [(String, NeonQuota.Snapshot?, NeonProblem?)] = [
@@ -235,6 +235,7 @@ enum ProjectsSnapshots {
             ("partial", snapshot([healthy, unread], unreadProjects: 1, unreadOrgs: 1), nil),
             ("last-read-failed", snapshot([healthy, failed], unreadProjects: 1), nil),
             ("session-expired", snapshot([warning]), .signedOut),
+            ("error", nil, .signedOut),
             ("empty", snapshot([]), nil),
             ("loading", nil, nil),
             ("long-name", snapshot([long]), nil)
@@ -244,99 +245,93 @@ enum ProjectsSnapshots {
         for variant in ProjectsSettingsSnapshots.NeonVariant.all {
             let directory = try variant.directory(in: output)
             appLanguageOverride = variant.language
-            ConfigStore.shared.config.theme = variant.dark ? "system" : "snow"
-            service.publishNeonOnlyFixture()
+            config.config.theme = variant.dark ? "system" : "snow"
             for (name, value, problem) in fixtures {
-                service.neon.publishFixture(value, now: now, problem: problem, refreshing: name == "loading")
-                open(flyout, barTop: 74, room: 1_012, budget: 912, appearance: variant.appearance)
-                let sample = try capture("tab-" + name, flyout, directory, tab: .neon, repos: 0, resize: .opening)
-                precondition(tabActions.isEmpty, "Neon opens without a selector when it is the only connection")
-                let hasOverflow = scrollViews(in: flyout.projectsHost).contains { scroll in
-                    (scroll.documentView?.bounds.height ?? 0) > scroll.contentView.bounds.height + 1
-                }
-                precondition(!hasOverflow, "\(name): the fixture must show the full row")
-                precondition(sample.frame.height <= 1_012, "The panel must fit in the room above the bar")
+                neon.publishFixture(value, now: now, problem: problem, refreshing: name == "loading")
+                flyout.openProjectsFixture(barTop: 74, room: 1_012, budget: 912, appearance: variant.appearance, kind: trayNeon)
+                try captureNeonPanel("panel-" + name, flyout, output: directory, room: 1_012, scrollable: false)
                 flyout.hide()
             }
+            neon.publishFixture(mixed, now: now)
+            flyout.openProjectsFixture(barTop: 74, room: 300, budget: 300, appearance: variant.appearance, kind: trayNeon)
+            try captureNeonPanel("panel-scroll", flyout, output: directory, room: 300, scrollable: true)
+            flyout.hide()
 
-            service.publishNeonOnlyFixture(githubStatus: .signedOut)
-            service.neon.publishFixture(snapshot([warning]), now: now)
-            let setupFlyout = FlyoutController(model: model) { _, _, _ in }
-            defer { setupFlyout.stop() }
-            open(setupFlyout, barTop: 74, room: 1_012, budget: 912, appearance: variant.appearance)
-            _ = try capture("tab-neon-only", setupFlyout, directory, tab: .neon, repos: 0, resize: .opening)
-            precondition(tabActions.isEmpty, "GitHub without a session must not add an Activity tab")
-            service.neon.publishFixture(nil, now: now, connected: false)
-            _ = try capture("setup-after-disconnect", setupFlyout, directory, tab: .setup, repos: 0)
-            precondition(!service.hasVisibleTabs && tabActions.isEmpty, "Setup must have no selectable tabs")
-            setupFlyout.hide()
+            ProjectsService.shared.publishFixture(fixture(now: now), now: now)
+            neon.publishFixture(nil, now: now, connected: false)
+            precondition(!model.trayAvailable(trayNeon), "Disconnected Neon must be absent from the bar")
+            config.config.trayLayout[trayNeon] = TrayPlace.more.rawValue
+            precondition(!model.availableMoreItems(in: config.config).contains(trayNeon), "Disconnected Neon must be absent from More")
+            neon.publishFixture(snapshot([warning]), now: now)
+            precondition(model.availableMoreItems(in: config.config).contains(trayNeon), "Connected Neon must appear in More")
+            let layout = config.config.trayLayout
+            let moreIDs = [trayBT, trayProjects, trayNeon, trayDownloads]
+            config.config.trayLayout = Dictionary(uniqueKeysWithValues: TrayItems.all.map {
+                ($0.id, moreIDs.contains($0.id) ? TrayPlace.more.rawValue : TrayPlace.hidden.rawValue)
+            })
+            precondition(Set(model.availableMoreItems(in: config.config)) == Set(moreIDs))
+            let more = MailOverflowPane(fm: FlyoutModel(), model: model)
+                .padding(18).fixedSize(horizontal: true, vertical: false).themedPanel()
+            _ = try ProjectsSettingsSnapshots.captureView(more, name: "more", output: directory, appearance: variant.appearance)
+            config.config.trayLayout = layout
+            config.config.trayLayout[trayNeon] = TrayPlace.hidden.rawValue
+            precondition(!model.availableMoreItems(in: config.config).contains(trayNeon), "Hidden Neon must leave More")
+            config.config.trayLayout[trayNeon] = TrayPlace.bar.rawValue
+            precondition(model.trayAvailable(trayNeon) && config.config.barTrayIDs.contains(trayNeon))
 
-            service.publishFixture(fixture(now: now), now: now)
-            service.publishVercelTokenFixture()
-            service.neon.publishFixture(snapshot([stale]), now: now)
-            let staleFlyout = FlyoutController(model: model) { _, _, _ in }
-            defer { staleFlyout.stop() }
-            open(staleFlyout, barTop: 74, room: 1_012, budget: 912, appearance: variant.appearance)
-            _ = try capture("activity-stale", staleFlyout, directory, tab: .activity, repos: 11, resize: .opening)
-            staleFlyout.hide()
-
-            service.neon.publishFixture(snapshot([long]), now: now)
-            // Open a new pane after switching from Neon-only to multiple connections.
-            let activityFlyout = FlyoutController(model: model) { _, _, _ in }
-            defer { activityFlyout.stop() }
-            open(activityFlyout, barTop: 74, room: 1_012, budget: 912, appearance: variant.appearance)
-            _ = try capture("activity-summary", activityFlyout, directory, tab: .activity, repos: 11, resize: .opening)
-            guard let selectNeon = tabActions[Tab.neon.title] else { throw SnapshotError("Missing Neon selector") }
-            selectNeon()
-            _ = try capture("tab-with-selector", activityFlyout, directory, tab: .neon, repos: 11)
-            service.neon.publishFixture(nil, now: now, connected: false)
-            _ = try capture("activity-after-disconnect", activityFlyout, directory, tab: .activity, repos: 11)
-            activityFlyout.hide()
-
-            // With no other source or pending items, the title says 0 pending and only appends Neon when shown.
-            service.publishNeonOnlyFixture()
             let columns: [(String, NeonQuota.Project, Int?)] = [
-                ("normal", healthy, nil), ("indicator", warning, 22), ("critical", critical, 8),
+                ("normal", healthy, nil), ("75", warning, 22), ("90", critical, 8),
                 ("limit", limit, 0), ("stale", stale, 22)
             ]
             var normalWidth: CGFloat?
             for (name, project, percent) in columns {
-                service.neon.publishFixture(snapshot([project]), now: now)
-                precondition(service.neon.bar?.leftPercent == percent, "Unexpected tray percentage for \(name)")
-                if name == "stale" { precondition(service.neon.bar?.stale == true) }
-                if name == "indicator" {
-                    let title = trayItemTitle(trayProjects, currentWeather: nil, weatherUnit: .celsius)
-                    precondition(title == tx("Projects · 0 pending · Neon: fake-shop, 22% of transfer left",
-                                            "Proyectos · 0 pendientes · Neon: fake-shop, queda 22% de transferencia"))
+                neon.publishFixture(snapshot([project]), now: now)
+                precondition(neon.bar?.leftPercent == percent, "Unexpected tray percentage for \(name)")
+                if name == "stale" { precondition(neon.bar?.stale == true) }
+                let title = trayItemTitle(trayNeon, currentWeather: nil, weatherUnit: .celsius)
+                if name == "normal" { precondition(title == "Neon") }
+                if name == "75" {
+                    precondition(title == tx("Neon: fake-shop, 22% of transfer left",
+                                             "Neon: fake-shop, queda 22% de transferencia"))
                 }
-                let bar = TrayView(model: model).item(trayProjects)
-                    .frame(height: ConfigStore.shared.barHeight)
-                    .background(FlyoutStyle.surface(dark: variant.dark))
+                let bar = HStack(spacing: 0) {
+                    TrayView(model: model).item(trayProjects)
+                    TrayView(model: model).item(trayNeon)
+                }
+                .frame(height: config.barHeight)
+                .background(FlyoutStyle.surface(dark: variant.dark))
                 let size = try ProjectsSettingsSnapshots.captureView(bar, name: "bar-" + name, output: directory,
-                                                                     appearance: variant.appearance)
-                if let normalWidth { precondition(size.width > normalWidth, "The Neon column must have room on the bar") }
+                                                                    appearance: variant.appearance)
+                if let normalWidth { precondition(close(size.width, normalWidth), "Neon's bar width must stay stable") }
                 if name == "normal" { normalWidth = size.width }
                 if name == "stale" {
-                    let title = trayItemTitle(trayProjects, currentWeather: nil, weatherUnit: .celsius)
-                    precondition(title == tx("Projects · 0 pending · Neon: fake-shop, 22% of transfer left · Stale data",
-                                            "Proyectos · 0 pendientes · Neon: fake-shop, queda 22% de transferencia · Datos vencidos"))
-                    // The native tooltip needs a pointer on screen. Show its real label beneath the tray item.
-                    let help = VStack(alignment: .leading, spacing: 8) {
-                        bar
-                        Text(title ?? "").font(.system(size: 11)).fixedSize()
-                    }
-                    .padding(10).themedPanel()
-                    _ = try ProjectsSettingsSnapshots.captureView(help, name: "bar-stale-help", output: directory,
-                                                                  appearance: variant.appearance)
-                }
-                if name == "normal" || name == "indicator" {
-                    let more = TrayMoreCells(ids: [trayBright, trayProjects, trayBT], fm: FlyoutModel(), model: model)
-                        .padding(8).fixedSize(horizontal: true, vertical: false).themedPanel()
-                    _ = try ProjectsSettingsSnapshots.captureView(more, name: "more-" + name, output: directory,
-                                                                  appearance: variant.appearance)
+                    precondition(title == tx("Neon: fake-shop, 22% of transfer left · Stale data",
+                                             "Neon: fake-shop, queda 22% de transferencia · Datos vencidos"))
                 }
             }
         }
+    }
+
+    private static func captureNeonPanel(_ name: String, _ flyout: FlyoutController, output: URL, room: CGFloat,
+                                         scrollable: Bool) throws {
+        let deadline = ProcessInfo.processInfo.systemUptime + 10
+        repeat {
+            flyout.projectsHost.layoutSubtreeIfNeeded()
+            if flyout.projectsIsAnimating { flyout.advanceFixtureAnimation(by: 1) }
+            let frame = flyout.panel.frame
+            if flyout.projectsOpeningFinished && !flyout.projectsRefitQueued && !flyout.projectsIsAnimating,
+               close(frame.height, flyout.projectsNaturalHeight),
+               let scroll = scrollViews(in: flyout.projectsHost).first, let document = scroll.documentView {
+                precondition(close(frame.width, 380) && frame.height <= room, "\(name): panel must fit")
+                let hasOverflow = document.bounds.height > scroll.contentView.bounds.height + 1
+                precondition(hasOverflow == scrollable, "\(name): unexpected scroll height")
+                try write(name, flyout: flyout, output: output)
+                printSample(name, Sample(frame: frame, contentHeight: flyout.projectsNaturalHeight))
+                return
+            }
+            RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
+        } while ProcessInfo.processInfo.systemUptime < deadline
+        throw SnapshotError("\(name): Neon panel did not finish measuring")
     }
 
     private static func captureVercel(model: TaskbarModel, now: Date, output: URL) throws {

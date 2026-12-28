@@ -35,12 +35,8 @@ enum WorktreeProcessUsage {
 }
 
 @MainActor
-final class ProjectsService {
-    static let shared = ProjectsService()
-    let neon = QuitNeon()
-}
-
-final class QuitNeon: @unchecked Sendable {
+final class NeonQuotaStore {
+    static let shared = NeonQuotaStore()
     private let probe = KillProbe()
     private lazy var scope = ToolProcess.GroupScope { [probe] pid in
         probe.record(kill(-pid, SIGKILL) == 0)
@@ -73,7 +69,7 @@ extension AppDelegate {
             let outcome = Relaunch.helperReopens ? "update" : "quit"
             let mail = MailService.shared.saving ? "unsaved" : "saved"
             if mode.contains("neon") {
-                print(outcome, mail, ProjectsService.shared.neon.stopped ? "neon-stopped" : "neon-running")
+                print(outcome, mail, NeonQuotaStore.shared.stopped ? "neon-stopped" : "neon-running")
             } else {
                 print(outcome, mail)
             }
@@ -101,7 +97,7 @@ extension AppDelegate {
         }
         if mode.contains("neon") {
             let ready = CommandLine.arguments[2]
-            MainActor.assumeIsolated { ProjectsService.shared.neon.start(ready: ready) }
+            MainActor.assumeIsolated { NeonQuotaStore.shared.start(ready: ready) }
             DispatchQueue.global().async {
                 for _ in 0..<300 {
                     if FileManager.default.fileExists(atPath: ready) { quit(); return }
@@ -131,7 +127,7 @@ extension AppDelegate {
 if mode == "neon-cleanup" {
     // Check the production cleanup hook before running cases that require AppKit.
     MainActor.assumeIsolated {
-        let neon = ProjectsService.shared.neon
+        let neon = NeonQuotaStore.shared
         let ready = CommandLine.arguments[2]
         neon.start(ready: ready)
         for _ in 0..<300 where !FileManager.default.fileExists(atPath: ready) {

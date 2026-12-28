@@ -27,7 +27,7 @@ enum SettingsDetail: String, Identifiable {
         case .usage: TrayItems.usage.title
         case .user: TrayItems.user.title
         case .github: ProjectsSource.github.rawValue
-        case .neon: "Neon"
+        case .neon: TrayItems.neon.title
         case .vercel: ProjectsProvider.vercel.name
         case .sentry: ProjectsProvider.sentry.name
         }
@@ -46,7 +46,7 @@ enum SettingsDetail: String, Identifiable {
         case .usage: TrayItems.usage.symbol
         case .user: TrayItems.user.symbol
         case .github: "chevron.left.forwardslash.chevron.right"
-        case .neon: NeonText.symbol
+        case .neon: TrayItems.neon.symbol
         case .vercel: "triangle.fill"
         case .sentry: "exclamationmark.triangle"
         }
@@ -97,6 +97,7 @@ enum SettingsDetail: String, Identifiable {
 struct IntegrationsPane: View {
     let open: (SettingsDetail) -> Void
     @ObservedObject private var projects = ProjectsService.shared
+    @ObservedObject private var neon = NeonQuotaStore.shared
     @Environment(\.settingsSnapshot) private var snapshot
 
     var body: some View {
@@ -146,7 +147,6 @@ struct IntegrationsPane: View {
         if snapshot == nil {
             if detail == .github { return projects.githubStatus.settingsText }
             if detail == .neon {
-                let neon = projects.neon
                 let status = neon.problem != nil ? tx("Needs attention", "Requiere atención")
                     : neon.connected ? tx("Connected", "Conectado") : tx("Not connected", "Sin conectar")
                 return detail.integrationDescription + " · " + status

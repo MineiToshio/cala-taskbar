@@ -470,6 +470,56 @@ extension NeonQuotaTests {
 
     private struct TestTimeout: Error {}
 
+    func testSavedTrayOrderInsertsNeonAfterProjects() throws {
+        let saved = Data("""
+            {"trayOrder":["__t_mail","__t_projects","__t_docker"],"trayLayout":{"__t_mail":"more"},
+             "neonConnected":true,"neonNotify":false}
+            """.utf8)
+        let config = try JSONDecoder().decode(Config.self, from: saved)
+        let projects = try XCTUnwrap(config.barTrayIDs.firstIndex(of: trayProjects))
+        XCTAssertEqual(Array(config.barTrayIDs.dropFirst(projects).prefix(3)), [trayProjects, trayNeon, trayDocker])
+        XCTAssertEqual(config.place(trayMail), .more)
+        XCTAssertTrue(config.neonConnected)
+        XCTAssertFalse(config.neonNotify)
+    }
+
+    @MainActor
+    func testNeonReadsWhenProjectsIsHiddenAndStopsWhenNeonIsHidden() async throws {
+        try await withPreferences { preferences, defaults in
+            preferences.config.neonConnected = true
+            preferences.config.trayLayout[trayProjects] = TrayPlace.hidden.rawValue
+            let gate = ReadGate([Self.success(0.74), Self.success(0.92)])
+            let service = NeonQuotaStore(config: preferences, defaults: defaults, now: { Self.date },
+                                         read: { _, _ in await gate.read() })
+            defer { service.stop() }
+            func wanted() -> Set<TrayService> {
+                let shown = TrayServicePlan.visibleItems(TrayItems.all.map(\.id), place: preferences.config.place)
+                return TrayServicePlan.wanted(visible: shown, welcomeDone: true)
+            }
+            for place in [TrayPlace.bar, .more] {
+                preferences.config.trayLayout[trayNeon] = place.rawValue
+                XCTAssertTrue(wanted().contains(.neon))
+                XCTAssertFalse(wanted().contains(.projects))
+            }
+            service.start()
+            try await waitUntil("Neon did not read with Projects hidden") { service.snapshot != nil }
+            var canSend: (@MainActor () -> Bool)?
+            service.deliver = { _, check, _ in canSend = check }
+            service.refresh()
+            try await waitUntil("Neon must be ready to send an alert") { canSend != nil }
+            XCTAssertEqual(canSend?(), true)
+
+            preferences.config.trayLayout[trayNeon] = TrayPlace.hidden.rawValue
+            XCTAssertFalse(wanted().contains(.neon))
+            XCTAssertEqual(canSend?(), false)
+            service.stop()
+            service.refresh()
+            service.panelOpened()
+            let calls = await gate.calls
+            XCTAssertEqual(calls, 2)
+        }
+    }
+
     @MainActor
     func testStoreConnectionAndDiskOnlyCheck() async throws {
         try await withPreferences { config, defaults in
@@ -1075,47 +1125,6 @@ extension NeonQuotaTests {
         let (project, meter) = try XCTUnwrap(NeonQuota.worst([expired, pace, greater], now: Self.date))
         XCTAssertEqual(project.id, greater.id)
         XCTAssertEqual(meter.leftPercent, 30)
-    }
-
-    @MainActor
-    func testProjectsWithoutNeonMatchesLegacyAvailabilityAndTabs() {
-        // Cover every status case, both classes of partial/failure, and the independent Vercel token flag.
-        let gitHub: [(ProjectsGitHubStatus, Bool)] = [
-            (.checking, false), (.missing, false), (.signedOut, true), (.connected("fake-user"), true),
-            (.failed(.offline), true), (.failed(.timeout), true), (.failed(.network), true)
-        ]
-        let scope = ProjectsScope(id: "fake-scope", label: nil)
-        let provider: [(ProjectsConnection?, Bool)] = [
-            (nil, false), (.checking, false), (.disconnected, false), (.connected, true),
-            (.partial([scope: .server]), true), (.partial([scope: .invalidToken]), true),
-            (.failed(.offline), true), (.failed(.timeout), true), (.failed(.network), true),
-            (.failed(.invalidToken), true)
-        ]
-        for (github, githubWasAvailable) in gitHub {
-            for (vercel, vercelWasAvailable) in provider {
-                for (sentry, sentryWasAvailable) in provider {
-                    let connections = [ProjectsProvider.vercel: vercel, .sentry: sentry].compactMapValues { $0 }
-                    let navigation = ProjectsService.navigation(github: github, connections: connections, neonConnected: false)
-                    let state = "\(github), Vercel \(String(describing: vercel)), Sentry \(String(describing: sentry))"
-                    XCTAssertEqual(navigation.available, githubWasAvailable || vercelWasAvailable || sentryWasAvailable, state)
-                    for hasVercelToken in [false, true] {
-                        // The first tab is also the legacy entry point for manual refresh.
-                        var tabs = navigation.activityTabs ? ["activity", "repositories"] : []
-                        if hasVercelToken { tabs.append("vercel") }
-                        XCTAssertEqual(tabs, hasVercelToken ? ["activity", "repositories", "vercel"] : ["activity", "repositories"], state)
-                    }
-                }
-            }
-        }
-    }
-
-    @MainActor
-    func testSignedOutGitHubOpensNeonWhenItIsTheOnlyConnection() {
-        let onlyNeon = ProjectsService.navigation(github: .signedOut, connections: [:], neonConnected: true)
-        XCTAssertTrue(onlyNeon.available)
-        XCTAssertFalse(onlyNeon.activityTabs)
-        let withSentry = ProjectsService.navigation(github: .signedOut, connections: [.sentry: .connected], neonConnected: true)
-        XCTAssertTrue(withSentry.activityTabs)
     }
 
     @MainActor

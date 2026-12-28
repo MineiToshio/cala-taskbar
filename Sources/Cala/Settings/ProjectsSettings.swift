@@ -9,7 +9,7 @@ struct ProjectsSettingsPane: View {
     var body: some View {
         Card {
             SettingRow(title: tx("Connections", "Conexiones"),
-                       caption: tx("GitHub, Vercel, Neon and Sentry", "GitHub, Vercel, Neon y Sentry")) {
+                       caption: tx("GitHub, Vercel and Sentry", "GitHub, Vercel y Sentry")) {
                 Button(action: openIntegrations) {
                     HStack(spacing: 4) {
                         Text(SettingsPane.integrations.title)

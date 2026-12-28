@@ -81,7 +81,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     func applicationWillTerminate(_ n: Notification) {
-        ProjectsService.shared.neon.shutdown()
+        NeonQuotaStore.shared.shutdown()
         if !receivedTerminationSignal { UpdateService.shared.recordVoluntaryQuit() }
         UpdateService.shared.stop()
         updates.stop()

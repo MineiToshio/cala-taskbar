@@ -118,10 +118,11 @@ final class TrayModule: CalaModule {
         case .music: MainActor.assumeIsolated { MusicService.shared.start(store: store) }
         case .docker: MainActor.assumeIsolated { DockerService.shared.start() }
         case .servers: MainActor.assumeIsolated { ServersService.shared.start() }
-        case .projects:
+        case .projects: MainActor.assumeIsolated { ProjectsService.shared.start(store: store) }
+        case .neon:
             MainActor.assumeIsolated {
-                ProjectsService.shared.neon.deliver = NeonQuotaNotifier.deliver
-                ProjectsService.shared.start(store: store)
+                NeonQuotaStore.shared.deliver = NeonQuotaNotifier.deliver
+                NeonQuotaStore.shared.start()
             }
         case .usage:
             let visible = usageVisible
@@ -162,6 +163,7 @@ final class TrayModule: CalaModule {
         case .docker: MainActor.assumeIsolated { DockerService.shared.stop() }
         case .servers: MainActor.assumeIsolated { ServersService.shared.stop() }
         case .projects: MainActor.assumeIsolated { ProjectsService.shared.stop() }
+        case .neon: MainActor.assumeIsolated { NeonQuotaStore.shared.stop() }
         case .usage:
             if let wakeObserver { NSWorkspace.shared.notificationCenter.removeObserver(wakeObserver) }
             wakeObserver = nil
@@ -267,7 +269,8 @@ final class TrayModule: CalaModule {
     func click(_ id: String, bar: Bar, controller: BarController) {
         // A click that arrives after its item was hidden (late event, accessibility action) opens nothing.
         guard isRunning, TrayServicePlan.acceptsClick(id, shown: controller.model.shownTray,
-                                                      placeable: TrayItems.all.map(\.id)) else { return }
+                                                      placeable: TrayItems.all.map(\.id)),
+              id != trayNeon || controller.model.trayAvailable(id) else { return }
         if id == trayJoin {
             controller.closeFlyout()
             if let e = CalendarLogic.joinCandidate(CalendarService.shared.events, now: Date(),

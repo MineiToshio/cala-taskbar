@@ -8,11 +8,11 @@ extension Notification.Name {
 
 extension TaskbarModel {
     func availableMoreItems(in config: Config) -> [String] {
-        config.moreTrayIDs.filter(trayAvailable)
+        config.moreTrayIDs.filter { trayAvailable($0, in: config) }
     }
 
     /// Whether a tray item has anything to show on this Mac right now.
-    func trayAvailable(_ id: String) -> Bool {
+    func trayAvailable(_ id: String, in config: Config? = nil) -> Bool {
         switch id {
         case trayMail: return MainActor.assumeIsolated { !MailService.shared.accounts.isEmpty }
         case trayKB: return !kbCode.isEmpty
@@ -20,6 +20,7 @@ extension TaskbarModel {
         case trayDisk: return disk != nil
         case trayDocker: return MainActor.assumeIsolated { DockerService.shared.available }
         case trayProjects: return MainActor.assumeIsolated { ProjectsService.shared.available }
+        case trayNeon: return (config ?? store.config).neonConnected
         case trayTasks: return MainActor.assumeIsolated { TasksService.shared.hasAccount }
         case trayBatt: return batt != nil
         case trayUsage: return usage.contains(where: \.available)
@@ -95,6 +96,8 @@ private func trayGlyphContent(id: String, model: TaskbarModel?) -> some View {
             Image(systemName: "server.rack").font(.system(size: 13))
         case trayProjects:
             Image(systemName: "chevron.left.forwardslash.chevron.right").font(.system(size: 14))
+        case trayNeon:
+            Image(systemName: TrayItems.neon.symbol).font(.system(size: 14))
         case trayBatt:
             Image(systemName: model?.batt.map(TaskbarModel.batterySymbol) ?? "battery.100").font(.system(size: 14))
         case trayUser:
@@ -429,6 +432,7 @@ struct TrayMoreCells: View {
     @ObservedObject var model: TaskbarModel
     @ObservedObject private var store = ConfigStore.shared
     @ObservedObject private var projects = ProjectsService.shared
+    @ObservedObject private var neon = NeonQuotaStore.shared
     @ObservedObject private var weather = WeatherService.shared
     /// While an icon is dragged: it and the order the grid previews.
     @State private var dragged: String?
@@ -467,9 +471,7 @@ struct TrayMoreCells: View {
 
     /// Slots an item takes: Claude and Codex together take two, one per service.
     private func span(_ id: String) -> Int {
-        if id == trayUsage { return max(1, min(2, model.usage.filter(\.available).count)) }
-        if id == trayProjects, projects.neon.bar != nil { return 2 }
-        return 1
+        id == trayUsage ? max(1, min(2, model.usage.filter(\.available).count)) : 1
     }
 
     /// Drag an icon to reorder More, like the bar: it follows the pointer, the others make room, and the order saves

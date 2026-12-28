@@ -20,12 +20,6 @@ enum ProjectsSource: String, CaseIterable, Identifiable {
 final class ProjectsService: ObservableObject {
     static let shared = ProjectsService()
     let vercelTab = VercelTabStore()
-    let neon = NeonQuotaStore()
-    private var neonChanges: AnyCancellable?
-
-    private init() {
-        neonChanges = neon.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
-    }
 
     private struct Display {
         var status: ProjectsGitHubStatus = .checking
@@ -60,30 +54,8 @@ final class ProjectsService: ObservableObject {
     private var githubAlertPending = false
     private var pendingDeployAlerts: [ProjectFailure] = []
 
-    var available: Bool { navigation.available }
-    var hasVisibleTabs: Bool { hasActivitySource || hasToken(.vercel) || neon.connected }
-
-    var hasActivitySource: Bool { navigation.activityTabs }
-
-    private var navigation: (available: Bool, activityTabs: Bool) {
-        Self.navigation(github: githubStatus, connections: connections, neonConnected: neon.connected)
-    }
-
-    static func navigation(github: ProjectsGitHubStatus, connections: [ProjectsProvider: ProjectsConnection],
-                           neonConnected: Bool) -> (available: Bool, activityTabs: Bool) {
-        // The legacy pane always offers Activity and Repos, and its tray item remains
-        // available during a failed read so cached data and manual refresh stay reachable.
-        guard neonConnected else {
-            return ((github != .missing && github != .checking) || connections.values.contains(where: \.canDisconnect), true)
-        }
-        if case .connected = github { return (true, true) }
-        let activityTabs = connections.values.contains {
-            switch $0 {
-            case .connected, .partial: !$0.needsTokenAction
-            case .checking, .disconnected, .failed: false
-            }
-        }
-        return (true, activityTabs)
+    var available: Bool {
+        (githubStatus != .missing && githubStatus != .checking) || connections.values.contains(where: \.canDisconnect)
     }
 
     func sourceState(_ source: ProjectsSource, now: Date) -> ProjectsSourceState {
@@ -135,7 +107,6 @@ final class ProjectsService: ObservableObject {
     func start(store: ConfigStore) {
         guard self.store == nil else { return }
         self.store = store
-        neon.start()
         ProjectIconStore.shared.start()
         runID = UUID()
         display = Display()
@@ -149,7 +120,6 @@ final class ProjectsService: ObservableObject {
     }
 
     func stop() {
-        neon.stop()
         ProjectIconStore.shared.stop()
         vercelTab.reset(hasToken: false)
         display = Display()
@@ -184,7 +154,6 @@ final class ProjectsService: ObservableObject {
     }
 
     func panelOpened() {
-        neon.panelOpened()
         if Date().timeIntervalSince(lastAttempt) >= 20 { refresh() }
     }
 

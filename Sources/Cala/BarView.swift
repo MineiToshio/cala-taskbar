@@ -358,6 +358,7 @@ struct TrayView: View {
     @ObservedObject private var tasks = TasksService.shared
     @ObservedObject private var servers = ServersService.shared
     @ObservedObject private var projects = ProjectsService.shared
+    @ObservedObject private var neon = NeonQuotaStore.shared
     @ObservedObject private var weather = WeatherService.shared
     @Environment(\.colorScheme) private var scheme
 
@@ -501,7 +502,9 @@ struct TrayItemFace: View {
         case trayServers:
             ServersTrayGlyph(count: servers.count)
         case trayProjects:
-            ProjectsTrayGlyph(slot: slot)
+            ProjectsTrayGlyph()
+        case trayNeon:
+            NeonTrayFace()
         case trayMail:
             MailTrayGlyph(unread: mail.unreadCount)
         case trayTasks:
@@ -532,9 +535,10 @@ struct TrayItemFace: View {
         let service = ProjectsService.shared
         let now = Date()
         let title = ProjectsCore.trayTitle(service.snapshot.attentionCount,
-                                          partial: service.hasActivitySource && service.hasPartialSources(now: now))
-        let base = tx(title.english, title.spanish)
-        return service.neon.bar.map { base + " · " + NeonText.tray($0) } ?? base
+                                          partial: service.hasPartialSources(now: now))
+        return tx(title.english, title.spanish)
+    case trayNeon:
+        return NeonQuotaStore.shared.bar.map(NeonText.tray) ?? TrayItems.neon.title
     case trayMail: return mailTrayTitle(MailService.shared.unreadCount)
     case trayTasks:
         let tasks = TasksService.shared

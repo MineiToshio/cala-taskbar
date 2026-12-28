@@ -189,6 +189,7 @@ struct TrayPane: View {
         case trayWeather: .weather
         case trayMusic: .music
         case trayProjects: .projects
+        case trayNeon: .neon
         case trayMail: .mail
         case trayTasks: .tasks
         case trayUsage: .usage
@@ -198,6 +199,11 @@ struct TrayPane: View {
     }
 
     private func itemCaption(_ id: String) -> String? {
+        if id == trayNeon {
+            if store.config.place(id) == .hidden { return tx("Readings and alerts paused", "Lecturas y avisos en pausa") }
+            if !store.config.neonConnected { return tx("Not connected", "Sin conectar") }
+            return SettingsDetail.neon.integrationDescription
+        }
         if id == trayMail && !mail.accountsLoadFailed && mail.accounts.isEmpty { return tx("No accounts", "Sin cuentas") }
         if id == trayTasks && !tasks.hasAccount { return tx("Not connected", "Sin conectar") }
         if id == trayTasks && store.config.place(id) == .hidden {

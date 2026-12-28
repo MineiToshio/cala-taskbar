@@ -34,7 +34,7 @@ Free · Source available · No Cala account required · macOS 14 or later · App
 
 **Docker** appears in the tray when Cala detects a local setup. Click the whale to manage containers, images and volumes.
 
-**For developers.** **Local servers** lists what is listening on a port on your Mac (Next.js, Vite, Postgres…) with a stop button. **Projects** gathers review requests, your pull requests, failed checks, Vercel deployments and Sentry issues. Its **Neon** tab shows the Free plan quota left for each project. Connect your accounts in *Settings → Integrations*.
+**For developers.** **Local servers** lists what is listening on a port on your Mac (Next.js, Vite, Postgres…) with a stop button. **Projects** gathers review requests, your pull requests, failed checks, Vercel deployments and Sentry issues. The **Neon** tray item shows the Free plan quota left for each project. Connect your accounts in *Settings → Integrations*.
 
 **Claude and Codex usage.** See how much of your 5-hour and weekly quota is left, when it resets, a forecast and an alert before it runs out. Connect in *Settings → Integrations → Claude & Codex*.
 
@@ -183,7 +183,7 @@ Permissions stay listed in *System Settings → Privacy & Security*; you can rem
 
 ## Privacy
 
-Cala’s window and layout features run locally. Connected integrations use your existing accounts. Claude and Codex usage can query their providers and, when your Claude Code session is about to expire or has expired, Cala may ask Claude Code to renew it (this sends a one-word message to Claude and can use a little of your plan), Tasks syncs with Google, Weather asks Open-Meteo for the forecast (and, when it uses your Mac’s location, asks Apple for the city name), Projects talks to GitHub, Vercel and Sentry with your own accounts and reads Neon usage through the Neon CLI (`neonctl` or `neon`), YouTube Music loads from YouTube, and Cala can check GitHub for updates.
+Cala’s window and layout features run locally. Connected integrations use your existing accounts. Claude and Codex usage can query their providers and, when your Claude Code session is about to expire or has expired, Cala may ask Claude Code to renew it (this sends a one-word message to Claude and can use a little of your plan), Tasks syncs with Google, Weather asks Open-Meteo for the forecast (and, when it uses your Mac’s location, asks Apple for the city name), Projects talks to GitHub, Vercel and Sentry with your own accounts, Neon reads usage through the Neon CLI (`neonctl` or `neon`), YouTube Music loads from YouTube, and Cala can check GitHub for updates.
 
 *Report a problem* shows your message, optional contact email and any technical details you choose to include. Your message and email are sent as previewed. After a crash, Cala asks by default before sending a summary with selected crash details and recent structured activity. The technical details contain no Google Tasks or Calendar data. If sending is unavailable in your build, you can **copy the report** and paste it in an [issue](https://github.com/MineiToshio/cala-taskbar/issues).
 

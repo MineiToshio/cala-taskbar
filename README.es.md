@@ -34,7 +34,7 @@ Gratis · Código visible · No requiere una cuenta de Cala · macOS 14 o más n
 
 **Docker** aparece en la bandeja cuando Cala detecta una instalación local. Haz clic en la ballena para gestionar contenedores, imágenes y volúmenes.
 
-**Para desarrolladores.** **Servidores locales** lista lo que escucha en un puerto de tu Mac (Next.js, Vite, Postgres…) con un botón para detenerlo. **Proyectos** reúne solicitudes de revisión, tus pull requests, checks fallidos, despliegues de Vercel e incidencias de Sentry. La pestaña **Neon** muestra la cuota gratuita que le queda a cada proyecto. Conecta tus cuentas en *Configuración → Integraciones*.
+**Para desarrolladores.** **Servidores locales** lista lo que escucha en un puerto de tu Mac (Next.js, Vite, Postgres…) con un botón para detenerlo. **Proyectos** reúne solicitudes de revisión, tus pull requests, checks fallidos, despliegues de Vercel e incidencias de Sentry. El ícono de **Neon** en la bandeja muestra la cuota gratuita que le queda a cada proyecto. Conecta tus cuentas en *Configuración → Integraciones*.
 
 **Uso de Claude y Codex.** Mira cuánto te queda de la cuota de 5 horas y de la semanal, cuándo se renueva, una previsión y un aviso antes de que se acabe. Conéctalo en *Configuración → Integraciones → Claude y Codex*.
 
@@ -183,7 +183,7 @@ Los permisos quedan listados en *Ajustes del Sistema → Privacidad y seguridad*
 
 ## Privacidad
 
-Las funciones de ventanas y distribuciones de Cala funcionan localmente. Las integraciones conectadas usan tus cuentas existentes. Claude y Codex pueden consultar el uso con sus proveedores y, cuando tu sesión de Claude Code está por vencer o ya venció, Cala puede pedirle a Claude Code que la renueve (envía un mensaje de una palabra a Claude y puede gastar un poco de tu plan), Tareas se sincroniza con Google, Clima pide el pronóstico a Open-Meteo (y, cuando usa la ubicación de tu Mac, le pide a Apple el nombre de la ciudad), Proyectos habla con GitHub, Vercel y Sentry con tus propias cuentas y lee el consumo de Neon mediante Neon CLI (`neonctl` o `neon`), YouTube Music se carga desde YouTube y Cala puede buscar actualizaciones en GitHub.
+Las funciones de ventanas y distribuciones de Cala funcionan localmente. Las integraciones conectadas usan tus cuentas existentes. Claude y Codex pueden consultar el uso con sus proveedores y, cuando tu sesión de Claude Code está por vencer o ya venció, Cala puede pedirle a Claude Code que la renueve (envía un mensaje de una palabra a Claude y puede gastar un poco de tu plan), Tareas se sincroniza con Google, Clima pide el pronóstico a Open-Meteo (y, cuando usa la ubicación de tu Mac, le pide a Apple el nombre de la ciudad), Proyectos habla con GitHub, Vercel y Sentry con tus propias cuentas, Neon lee tu consumo mediante Neon CLI (`neonctl` o `neon`), YouTube Music se carga desde YouTube y Cala puede buscar actualizaciones en GitHub.
 
 *Reportar un problema* muestra el mensaje, el correo de contacto opcional y la información técnica que elijas incluir. Tu mensaje y correo se envían tal como aparecen en la vista previa. Si Cala se cierra inesperadamente, por defecto te pregunta antes de enviar un resumen con detalles seleccionados del fallo y actividad estructurada reciente. La información técnica no incluye datos de Google Tasks ni de Calendar. Si tu versión no permite el envío, puedes **copiar el informe** y pegarlo en un [issue](https://github.com/MineiToshio/cala-taskbar/issues).
 

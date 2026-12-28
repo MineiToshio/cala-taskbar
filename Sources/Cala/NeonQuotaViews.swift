@@ -1,7 +1,7 @@
+import AppKit
 import SwiftUI
 
 enum NeonText {
-    static let symbol = "cylinder.split.1x2"
     static var openSettings: String { tx("Open Neon settings", "Abrir configuración de Neon") }
     static var reading: String { tx("Reading Neon projects…", "Leyendo los proyectos de Neon…") }
     private static var staleData: String { tx("Stale data", "Datos vencidos") }
@@ -116,13 +116,6 @@ enum NeonText {
         [.toolMissing, .nodeMissing, .nodeOutdated].contains(problem)
     }
 
-    static func summary(_ project: String, _ metric: NeonQuota.Metric, _ left: Int, stale: Bool) -> String {
-        let name = self.metric(metric).lowercased()
-        let text = tx("Neon · \(project) has the least left: \(left)% of \(name)",
-                      "Neon · \(project) es el que menos tiene: queda \(left)% de \(name)")
-        return stale ? text + " · " + staleData : text
-    }
-
     static func tray(_ item: NeonQuota.BarItem) -> String {
         let name = metric(item.metric).lowercased()
         let text = tx("Neon: \(item.projectName), \(item.leftPercent)% of \(name) left",
@@ -140,7 +133,82 @@ enum NeonText {
     }
 }
 
-struct NeonQuotaTab: View {
+struct NeonPane: View {
+    let availableHeight: CGFloat
+    let didMeasure: () -> Void
+    @ObservedObject private var service = NeonQuotaStore.shared
+    @State private var contentHeight: CGFloat?
+    @State private var footerHeight: CGFloat = 24
+
+    var body: some View {
+        TimelineView(.periodic(from: .now, by: 15)) { context in
+            let now = max(context.date, Date())
+            VStack(alignment: .leading, spacing: 10) {
+                header(now: now)
+                ScrollView {
+                    NeonQuotaContent(store: service, now: now, openSettings: openSettings, open: openProject)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { contentHeight = $0 }
+                }
+                .frame(height: min(contentHeight ?? 50, max(0, availableHeight - 22 - 20 - footerHeight)))
+                VStack(alignment: .leading, spacing: 6) {
+                    Divider()
+                    Text(NeonText.footer).font(.system(size: 10.5)).flyoutTertiary()
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .onGeometryChange(for: CGFloat.self, of: { $0.size.height }) { footerHeight = $0 }
+            }
+        }
+        .onAppear { service.panelOpened() }
+        .onChange(of: contentHeight != nil) { _, measured in
+            if measured { didMeasure() }
+        }
+        .onChange(of: service.connected) { _, connected in
+            if !connected { NotificationCenter.default.post(name: .flyoutHide, object: nil) }
+        }
+    }
+
+    private func header(now: Date) -> some View {
+        HStack(spacing: 7) {
+            Text(TrayItems.neon.title).font(.system(size: 14, weight: .semibold))
+                .accessibilityAddTraits(.isHeader)
+            Spacer(minLength: 0)
+            if let readAt = service.snapshot?.readAt {
+                Text(NeonText.lastRead(readAt, now: now)).font(.system(size: 11)).monospacedDigit()
+                    .flyoutTertiary().fixedSize()
+            }
+            if service.refreshing {
+                ProgressView().controlSize(.mini).frame(width: 22, height: 22)
+                    .accessibilityLabel(NeonText.reading)
+            } else {
+                headerButton("arrow.clockwise", title: tx("Refresh", "Actualizar"), action: service.refresh)
+            }
+            headerButton("gearshape", title: NeonText.openSettings, action: openSettings)
+        }
+        .frame(minHeight: 22)
+    }
+
+    private func headerButton(_ symbol: String, title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) {
+            Image(systemName: symbol).font(.system(size: 13, weight: .medium))
+                .frame(width: 22, height: 22).contentShape(Rectangle())
+        }
+        .buttonStyle(.plainPointer).flyoutSecondary().help(title).accessibilityLabel(title)
+    }
+
+    private func openSettings() {
+        NotificationCenter.default.post(name: .flyoutHide, object: nil)
+        SettingsWindowController.shared.show(detail: .neon)
+    }
+
+    private func openProject(_ url: URL) {
+        NotificationCenter.default.post(name: .flyoutHide, object: nil)
+        NSWorkspace.shared.open(url)
+    }
+}
+
+private struct NeonQuotaContent: View {
     @ObservedObject var store: NeonQuotaStore
     let now: Date
     let openSettings: () -> Void
@@ -178,7 +246,7 @@ struct NeonQuotaTab: View {
 
     private func notice(_ text: String, warning: Bool = false, settings: Bool = false) -> some View {
         VStack(alignment: .leading, spacing: 7) {
-            Label(text, systemImage: warning ? "exclamationmark.triangle" : NeonText.symbol)
+            Label(text, systemImage: warning ? "exclamationmark.triangle" : TrayItems.neon.symbol)
                 .font(.system(size: 12))
                 .foregroundStyle(warning ? NeonText.color(.warning, muted: false, dark: dark) : FlyoutStyle.secondary(dark: dark))
                 .fixedSize(horizontal: false, vertical: true)
@@ -316,46 +384,20 @@ private struct NeonProjectCard: ViewModifier {
     }
 }
 
-struct NeonSummaryRow: View {
-    let project: NeonQuota.Project
-    let meter: NeonQuota.Meter
-    let now: Date
-    let action: () -> Void
-    @Environment(\.colorScheme) private var scheme
-
-    var body: some View {
-        if let left = meter.leftPercent {
-            let stale = NeonQuota.freshness(project, now: now) == .stale
-            Button(action: action) {
-                HStack(spacing: 8) {
-                    Image(systemName: NeonText.symbol)
-                        .foregroundStyle(NeonText.color(meter.level, muted: stale, dark: scheme == .dark))
-                        .accessibilityHidden(true)
-                    Text(NeonText.summary(project.name, meter.metric, left, stale: stale))
-                        .fixedSize(horizontal: false, vertical: true)
-                    Spacer(minLength: 0)
-                    Image(systemName: "chevron.right").foregroundStyle(.secondary).accessibilityHidden(true)
-                }
-                .font(.system(size: 11.5, weight: .medium))
-                .modifier(NeonProjectCard())
-                .contentShape(Rectangle())
-            }
-            .buttonStyle(.plainPointer)
-        }
-    }
-}
-
-struct NeonTrayColumn: View {
-    let item: NeonQuota.BarItem
+struct NeonTrayFace: View {
+    @ObservedObject private var service = NeonQuotaStore.shared
     @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         VStack(spacing: 3) {
-            Image(systemName: NeonText.symbol).font(.system(size: 14))
-            Text(item.level == .limit ? tx("Limit", "Límite") : "\(item.leftPercent)%")
-                .font(.system(size: 9.5, weight: .semibold)).monospacedDigit().fixedSize()
+            Image(systemName: TrayItems.neon.symbol).font(.system(size: 14))
+            if let item = service.bar {
+                Text(item.level == .limit ? tx("Limit", "Límite") : "\(item.leftPercent)%")
+                    .font(.system(size: 9.5, weight: .medium)).monospacedDigit().fixedSize()
+            }
         }
-        .foregroundStyle(NeonText.color(item.level, muted: item.stale, dark: scheme == .dark))
+        .frame(width: 30)
+        .foregroundStyle(service.bar.map { NeonText.color($0.level, muted: $0.stale, dark: scheme == .dark) } ?? .primary)
         .accessibilityHidden(true)
     }
 }

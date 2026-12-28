@@ -8,6 +8,7 @@ let trayKB = "__t_kb", trayWifi = "__t_wifi", trayBT = "__t_bt", trayBright = "_
 let trayUsage = "__t_usage_combined", traySystem = "__t_system", trayDisk = "__t_disk"
 let trayWeather = "__t_weather", trayMusic = "__t_music"
 let trayDocker = "__t_docker", trayServers = "__t_servers", trayProjects = "__t_projects", trayMail = "__t_mail", trayTasks = "__t_tasks"
+let trayNeon = "__t_neon"
 let trayBatt = "__t_batt", trayUser = "__t_user", trayDownloads = "__t_downloads", trayTrash = "__t_trash"
 let trayClock = "__t_clock", trayJoin = "__t_join", trayMore = "__t_more"
 
@@ -33,6 +34,8 @@ enum TrayService: String, CaseIterable {
     case servers
     /// GitHub, Vercel and Sentry refreshes and failure alerts.
     case projects
+    /// Transfer and compute quota reads using the connected Neon CLI session.
+    case neon
     /// Claude and Codex quota fetches, their file watchers and the pace notifications.
     case usage
     /// IMAP sync, the network monitor and the warm message web view.
@@ -53,6 +56,7 @@ enum TrayService: String, CaseIterable {
         case .docker: return [trayDocker]
         case .servers: return [trayServers]
         case .projects: return [trayProjects]
+        case .neon: return [trayNeon]
         case .usage: return [trayUsage]
         case .mail: return [trayMail]
         case .tasks: return [trayTasks]
@@ -61,7 +65,7 @@ enum TrayService: String, CaseIterable {
     }
 
     /// Waits for the welcome to finish before making permission or Keychain requests.
-    var waitsForWelcome: Bool { self == .usage || self == .mail || self == .tasks || self == .projects || self == .music }
+    var waitsForWelcome: Bool { self == .usage || self == .mail || self == .tasks || self == .projects || self == .neon || self == .music }
 }
 
 enum TrayServicePlan {

@@ -38,14 +38,10 @@ final class NeonQuotaTextTests: XCTestCase {
                                      leftPercent: 22, stale: true)
         appLanguageOverride = "en"
         XCTAssertEqual(NeonText.tray(stale), "Neon: fake-shop, 22% of transfer left · Stale data")
-        XCTAssertEqual(NeonText.summary("fake-shop", .transfer, 22, stale: true),
-                       "Neon · fake-shop has the least left: 22% of transfer · Stale data")
         XCTAssertEqual(NeonText.problem(.rateLimited, connected: false),
                        "Neon asked Cala to wait. Try connecting again later.")
         appLanguageOverride = "es"
         XCTAssertEqual(NeonText.tray(stale), "Neon: fake-shop, queda 22% de transferencia · Datos vencidos")
-        XCTAssertEqual(NeonText.summary("fake-shop", .transfer, 22, stale: false),
-                       "Neon · fake-shop es el que menos tiene: queda 22% de transferencia")
         XCTAssertEqual(NeonText.problem(.rateLimited, connected: false),
                        "Neon pidió esperar. Vuelve a intentar conectar más tarde.")
         XCTAssertEqual(NeonText.problem(.rateLimited), "Neon pidió esperar. Cala lo intentará más tarde.")

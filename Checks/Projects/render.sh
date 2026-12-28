@@ -71,7 +71,8 @@ sed -i '' -e '/^        let readingMail =/i\
 cat >> "$work/Flyout.swift" <<'SWIFT'
 
 extension FlyoutController {
-    func openProjectsFixture(barTop: CGFloat, room: CGFloat, budget: CGFloat, appearance: NSAppearance.Name = .aqua) {
+    func openProjectsFixture(barTop: CGFloat, room: CGFloat, budget: CGFloat, appearance: NSAppearance.Name = .aqua,
+                             kind: String = trayProjects) {
         let visibleHeight = budget + 90
         let visibleFrame = NSRect(x: -10_000, y: barTop + room + 14 - visibleHeight, width: 2_000, height: visibleHeight)
         #if PROJECTS_BEFORE
@@ -82,11 +83,11 @@ extension FlyoutController {
         fm.roomAboveBar = max(0, visibleFrame.maxY - barTop - 14)
         fm.fromMore = false
         fm.minHeight = 0
-        fm.kind = trayProjects
+        fm.kind = kind
         fm.token += 1
         fit()
         #else
-        preparePresentation(kind: trayProjects, barTop: barTop, centerX: visibleFrame.midX,
+        preparePresentation(kind: kind, barTop: barTop, centerX: visibleFrame.midX,
                             screenFrame: visibleFrame, visibleFrame: visibleFrame)
         #endif
         panel.appearance = NSAppearance(named: appearance)
@@ -136,8 +137,7 @@ sed -e '/^struct ProjectsPane: View {/a\
                     }) { if ProjectsSnapshots.activeSource == fixtureSource { ProjectsSnapshots.appliedLayout = $0 } }\
 ' Sources/Cala/ProjectsViews.swift > "$work/ProjectsViews.swift"
 if [[ "$mode" == after ]]; then
-    sed -i '' -e 's/Rows(tab: tab.title,/Rows(tab: tab?.title ?? "",/' \
-        -e 's/rows: .init(tab: tab.title,/rows: .init(tab: tab?.title ?? "",/' \
+    sed -i '' \
         -e '/^ *\.accessibilityAddTraits(selected ? \.isSelected : \[\])$/a\
                 .onAppear { if ProjectsSnapshots.activeSource == fixtureSource { ProjectsSnapshots.tabActions[choice.title] = select } }\
 ' -e '/^ *\.accessibilityValue(isOpen ? tx(/a\
@@ -164,13 +164,6 @@ extension ProjectsService {
     }
 
     #if !PROJECTS_BEFORE
-    func publishNeonOnlyFixture(githubStatus: ProjectsGitHubStatus = .missing) {
-        display = Display(status: githubStatus)
-        connections = [:]
-        snapshot = ProjectsSnapshot()
-        publishTokenState(.missing, for: .vercel)
-    }
-
     func publishVercelTokenFixture() {
         publishTokenState(.stored, for: .vercel)
     }
@@ -181,12 +174,12 @@ SWIFT
 files=(${(f)"$(/usr/bin/find Sources/Cala -type f -name '*.swift' | /usr/bin/grep -Ev '^Sources/Cala/(main|AppPaths|Flyout|ProjectsService|ProjectsViews)\.swift$')"})
 if [[ "$mode" == after ]]; then
     # Fixture copies cannot run the Neon CLI or even look up an installation.
-    /usr/bin/sed -i '' 's/^    let neon = NeonQuotaStore()$/    let neon = NeonQuotaStore.fixture()/' "$work/ProjectsService.swift"
-    if ! /usr/bin/grep -q '^    let neon = NeonQuotaStore.fixture()$' "$work/ProjectsService.swift"; then
-        print -u2 'The Neon guard no longer matches ProjectsService.swift'
+    /usr/bin/sed 's/^    static let shared = NeonQuotaStore()$/    static let shared = NeonQuotaStore.fixture()/' \
+        Sources/Cala/NeonQuotaStore.swift > "$work/NeonQuotaStore.swift"
+    if ! /usr/bin/grep -q '^    static let shared = NeonQuotaStore.fixture()$' "$work/NeonQuotaStore.swift"; then
+        print -u2 'The Neon guard no longer matches NeonQuotaStore.swift'
         exit 1
     fi
-    cp Sources/Cala/NeonQuotaStore.swift "$work/NeonQuotaStore.swift"
     cat >> "$work/NeonQuotaStore.swift" <<'SWIFT'
 
 extension NeonQuotaStore {
