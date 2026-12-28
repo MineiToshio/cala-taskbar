@@ -940,7 +940,7 @@ extension NeonQuotaTests {
             let scope = ToolProcess.GroupScope(killGroup: { probe.kill($0) })
             let store = NeonQuotaStore(config: config, defaults: defaults, now: { Self.date }, read: { _, _ in
                 // Simulate the process group of a pending read without running a tool.
-                XCTAssertTrue(scope.register(42))
+                XCTAssertEqual(scope.spawn { (42, 0) }.1, 0)
                 return await gate.read()
             }, processScope: scope)
             await gate.pause()
@@ -948,8 +948,10 @@ extension NeonQuotaTests {
             try await waitUntil("Hidden connection did not start") { await gate.calls == 1 }
             store.shutdown()
             XCTAssertEqual(probe.killed, [42])
-            XCTAssertFalse(scope.isOpen)
-            XCTAssertFalse(scope.register(43))
+            XCTAssertEqual(scope.spawn {
+                XCTFail("Quit allowed another launch")
+                return (43, 0)
+            }.1, ECANCELED)
             store.shutdown()
             store.connect()
             let calls = await gate.calls
