@@ -47,7 +47,8 @@ struct LoginEnvironment: Equatable {
 
     /// Reads the login environment once per refresh interval, with a three-second command timeout.
     static func load(home: String, runner: ToolRunning, developerToolsInstalled: Bool = WorktreeGit.available,
-                     inherited: [String: String] = ProcessInfo.processInfo.environment, shellName: () -> String? = accountShellPath) -> LoginEnvironment {
+                     inherited: [String: String] = ProcessInfo.processInfo.environment, shellName: () -> String? = accountShellPath,
+                     usesCache: Bool = true) -> LoginEnvironment {
         loadLock.lock()
         defer { loadLock.unlock() }
         let now = ProcessInfo.processInfo.systemUptime
@@ -55,10 +56,10 @@ struct LoginEnvironment: Equatable {
         let fallback = Self(path: ToolLocator.absoluteDirectories(inheritedPath + ToolLocator.typicalDirectories(home: home)),
                             variables: inherited.filter { keys.contains($0.key) && $0.key != "PATH" && !$0.value.isEmpty })
         guard developerToolsInstalled else { return fallback }
-        if let existing = cache[home], existing.expires > now { return existing.environment }
+        if usesCache, let existing = cache[home], existing.expires > now { return existing.environment }
         cache = cache.filter { $0.value.expires > now }
         let environment = read(home: home, runner: runner, shell: shellName(), fallback: fallback, inherited: inherited)
-        cache[home] = CacheEntry(environment)
+        if usesCache { cache[home] = CacheEntry(environment) }
         return environment
     }
 
@@ -273,8 +274,50 @@ enum ToolProcess: ToolRunning {
         }
     }
 
+    /// Owns the live groups of one service so quitting can stop them before AppKit exits.
+    final class GroupScope: ToolRunning, @unchecked Sendable {
+        private let lock = NSLock()
+        private let killGroup: @Sendable (pid_t) -> Void
+        private var pids = Set<pid_t>()
+        private var closed = false
+
+        init(killGroup: @escaping @Sendable (pid_t) -> Void = { _ = kill(-$0, SIGKILL) }) {
+            self.killGroup = killGroup
+        }
+
+        func close() {
+            lock.withLock {
+                guard !closed else { return }
+                closed = true
+                pids.forEach(killGroup)
+            }
+        }
+
+        func spawn(_ launch: () -> (pid_t, Int32)) -> (pid_t, Int32) {
+            lock.withLock {
+                guard !closed else { return (0, ECANCELED) }
+                let result = launch()
+                if result.1 == 0 { pids.insert(result.0) }
+                return result
+            }
+        }
+
+        func forget(_ pid: pid_t) {
+            _ = lock.withLock { pids.remove(pid) }
+        }
+
+        func run(_ c: ToolCommand, environment: [String: String], cwd: String, isCancelled: () -> Bool) -> ToolOutput {
+            ToolProcess.live.run(c, environment: environment, cwd: cwd, isCancelled: isCancelled, scope: self)
+        }
+    }
+
     /// Executes literal arguments and retains only the bounded head and/or tail of each stream.
     func run(_ c: ToolCommand, environment: [String: String], cwd: String, isCancelled: () -> Bool) -> ToolOutput {
+        run(c, environment: environment, cwd: cwd, isCancelled: isCancelled, scope: nil)
+    }
+
+    private func run(_ c: ToolCommand, environment: [String: String], cwd: String,
+                     isCancelled: () -> Bool, scope: GroupScope?) -> ToolOutput {
         let env = environment.merging(c.extraEnvironment) { _, extra in extra }
         let argvStrings = [c.executable] + c.arguments
         let envStrings = env.map { "\($0.key)=\($0.value)" }
@@ -333,18 +376,21 @@ enum ToolProcess: ToolRunning {
         guard !argv.dropLast().contains(nil), !envp.dropLast().contains(nil) else { return Self.launchError(ENOMEM) }
 
         let deadline = ProcessInfo.processInfo.systemUptime + c.timeout
-        let (pid, spawnError) = WorktreeProcessUsage.spawn(c.executable) {
-            posix_spawn(&$0, c.executable, &actions, &attributes, &argv, &envp)
+        func launch() -> (pid_t, Int32) {
+            WorktreeProcessUsage.spawn(c.executable) {
+                posix_spawn(&$0, c.executable, &actions, &attributes, &argv, &envp)
+            }
         }
+        let (pid, spawnError) = scope?.spawn(launch) ?? launch()
         guard spawnError == 0 else { return Self.launchError(spawnError) }
         output.fileHandleForWriting.closeFile()
         errors.fileHandleForWriting.closeFile()
         return Self.collect(pid, stdout: stdout, stderr: stderr, stdoutLimit: c.stdoutLimit,
-                            deadline: deadline, isCancelled: isCancelled)
+                            deadline: deadline, isCancelled: isCancelled, scope: scope)
     }
 
     private static func collect(_ pid: pid_t, stdout: Int32, stderr: Int32, stdoutLimit: Int, deadline: TimeInterval,
-                                isCancelled: () -> Bool) -> ToolOutput {
+                                isCancelled: () -> Bool, scope: GroupScope?) -> ToolOutput {
         var output = Capture(headLimit: min(max(0, stdoutLimit), 16 * 1024 * 1024)), errors = Capture(headLimit: 0)
         var buffer = [UInt8](repeating: 0, count: 8192)
         var graceDeadline: TimeInterval?
@@ -357,6 +403,7 @@ enum ToolProcess: ToolRunning {
             if let graceDeadline {
                 if now >= graceDeadline {
                     kill(-pid, SIGKILL)
+                    scope?.forget(pid)
                     reapInBackground(pid)
                     return .init(status: 128 + SIGKILL, stdout: output.text, stderr: errors.text,
                                  timedOut: timedOut, launchFailed: false)
@@ -367,6 +414,7 @@ enum ToolProcess: ToolRunning {
                     var info = siginfo_t()
                     let checked = waitid(P_PID, id_t(pid), &info, WEXITED | WNOHANG | WNOWAIT)
                     if checked == 0, info.si_pid == pid {
+                        scope?.forget(pid)
                         var status: Int32 = 0
                         var waited: pid_t
                         repeat { waited = waitpid(pid, &status, 0) } while waited == -1 && errno == EINTR
@@ -376,6 +424,7 @@ enum ToolProcess: ToolRunning {
                                      timedOut: false, launchFailed: false, stdoutComplete: output.complete)
                     }
                     if checked != 0, errno != EINTR {
+                        scope?.forget(pid)
                         return .init(status: -1, stdout: output.text, stderr: errors.text,
                                      timedOut: false, launchFailed: false)
                     }

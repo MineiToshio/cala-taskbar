@@ -39,16 +39,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
         guard quitLimit == nil else { return .terminateLater }
+        var waitingForNeon = false
+        var waitingForMail = false
         let reply = { [weak self] in
-            guard let self, let limit = self.quitLimit else { return }
+            guard !waitingForNeon, !waitingForMail, let self, let limit = self.quitLimit else { return }
             limit.invalidate()
             self.quitLimit = nil
             sender.reply(toApplicationShouldTerminate: true)
         }
-        guard MailService.shared.deferQuitIfSaving(reply) else { return .terminateNow }
+        waitingForNeon = ProjectsService.shared.neon.deferQuitIfReading {
+            waitingForNeon = false
+            reply()
+        }
+        waitingForMail = MailService.shared.deferQuitIfSaving {
+            waitingForMail = false
+            reply()
+        }
+        guard waitingForMail || waitingForNeon else { return .terminateNow }
         // The save can be waiting for a Keychain dialog. A timer also fires when the quit began in a main-queue block.
         let limit = Timer(timeInterval: 3, repeats: false) { _ in
-            log("quit: a mail account is still being saved, not waiting longer")
+            if waitingForMail { log("quit: a mail account is still being saved, not waiting longer") }
+            waitingForMail = false
             reply()
         }
         quitLimit = limit
@@ -58,14 +69,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// A sheet or a modal alert makes AppKit refuse to quit, which left Cala running after a SIGTERM (an
     /// installer, a logout script, `pkill`). Close them first, then quit normally so Dock and menu bar are restored.
+    @MainActor
     private func quitOnSignal() {
         receivedTerminationSignal = true
         log("signal: SIGTERM, quitting")
         // If AppKit still refuses (a SwiftUI sheet can keep it busy), do the same cleanup and exit anyway.
+        var finishing = false
         let finish = { [weak self] in
-            log("signal: quit was refused, exiting after cleanup")
-            self?.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
-            exit(0)
+            guard !finishing else { return }
+            finishing = true
+            let exitAfterCleanup: () -> Void = {
+                log("signal: quit was refused, exiting after cleanup")
+                self?.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+                exit(0)
+            }
+            if !ProjectsService.shared.neon.deferQuitIfReading(exitAfterCleanup) { exitAfterCleanup() }
         }
         for (seconds, waitsForSave) in [(2.0, true), (4.0, false)] {
             RunLoop.main.add(Timer(timeInterval: seconds, repeats: false) { _ in
@@ -109,7 +127,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The main queue stands still while an alert or a menu opened from one of its blocks is up; the run loop does not.
         let source = DispatchSource.makeSignalSource(signal: SIGTERM, queue: .global(qos: .userInitiated))
         source.setEventHandler { [weak self] in
-            RunLoop.main.perform(inModes: [.common]) { self?.quitOnSignal() }
+            RunLoop.main.perform(inModes: [.common]) { MainActor.assumeIsolated { self?.quitOnSignal() } }
             CFRunLoopWakeUp(CFRunLoopGetMain())
         }
         terminationSource = source

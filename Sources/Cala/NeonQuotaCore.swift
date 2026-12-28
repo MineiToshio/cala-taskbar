@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 
 enum NeonProblem: Error, Equatable, Sendable {
@@ -241,7 +242,8 @@ enum NeonQuota {
     static func freshness(_ project: Project, now: Date) -> Freshness {
         if let cycle = project.cycle, cycle.end <= now { return .cycleEnded }
         guard let readAt = project.readAt else { return .neverRead }
-        return now.timeIntervalSince(readAt) > 3 * 3_600 ? .stale : .current
+        let age = now.timeIntervalSince(readAt)
+        return age < -5 || age > 3 * 3_600 ? .stale : .current
     }
 
     static func sorted(_ projects: [Project], now: Date) -> [Project] {
@@ -291,16 +293,25 @@ enum NeonQuota {
 
     static func sameCycle(_ lhs: Date, _ rhs: Date) -> Bool { abs(lhs.timeIntervalSince(rhs)) < 86_400 }
 
+    static func alertKey(projectID: String, metric: Metric) -> String {
+        let input = Data("\(projectID)|\(metric.rawValue)".utf8)
+        return SHA256.hash(data: input).prefix(16).map { String(format: "%02x", $0) }.joined()
+    }
+
     static func planAlerts(_ snapshot: Snapshot, records: [String: AlertRecord], now: Date)
         -> (alerts: [Alert], records: [String: AlertRecord]) {
-        var next = records.filter { now.timeIntervalSince($0.value.cycleEnd) <= 40 * 86_400 }
+        // Free cycles are monthly. Allow two months of clock drift before treating a date as invalid.
+        let latestCycleEnd = now.addingTimeInterval(62 * 86_400)
+        var next = records.filter {
+            $0.value.cycleEnd <= latestCycleEnd && now.timeIntervalSince($0.value.cycleEnd) <= 40 * 86_400
+        }
         var alerts: [Alert] = []
         for project in snapshot.projects where freshness(project, now: now) == .current {
-            guard project.plan == .free, let cycle = project.cycle else { continue }
+            guard project.plan == .free, let cycle = project.cycle, cycle.end <= latestCycleEnd else { continue }
             for metric in Metric.allCases {
                 guard let meter = meter(metric, of: project, now: now),
                       let limit = meter.limit, let leftPercent = meter.leftPercent else { continue }
-                let key = "\(project.id)|\(metric.rawValue)"
+                let key = alertKey(projectID: project.id, metric: metric)
                 let record = AlertRecord(cycleEnd: cycle.end, level: meter.level)
                 guard let previous = next[key] else {
                     next[key] = record

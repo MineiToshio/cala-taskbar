@@ -1,6 +1,12 @@
 import Combine
 import Foundation
 
+protocol NeonQuotaPreferences: AnyObject {
+    var config: Config { get set }
+}
+
+extension ConfigStore: NeonQuotaPreferences {}
+
 @MainActor
 final class NeonQuotaStore: ObservableObject {
     typealias Deliver = @MainActor (_ alert: NeonQuota.Alert,
@@ -22,11 +28,15 @@ final class NeonQuotaStore: ObservableObject {
     private enum ReadKind { case connect, refresh }
 
     private static let recordsKey = "neonAlertRecords"
-    private let config: ConfigStore
+    private let config: NeonQuotaPreferences
     private let defaults: UserDefaults
     private let now: () -> Date
     private let read: Read
     private let locateOnDisk: @Sendable () -> NeonQuotaReader.Tool?
+    private let isExecutable: @Sendable (NeonQuotaReader.Tool) -> Bool
+    private let waitForTick: @Sendable () async throws -> Void
+    private let processScope: ToolProcess.GroupScope?
+    private var shuttingDown = false
 
     private var active = false
     private var generation = UUID()
@@ -47,31 +57,40 @@ final class NeonQuotaStore: ObservableObject {
 
     convenience init(config: ConfigStore = .shared, defaults: UserDefaults = .standard,
                      now: @escaping () -> Date = Date.init, read: Read? = nil) {
-        self.init(config: config, defaults: defaults, now: now, read: read ?? Self.liveRead,
-                  locateOnDisk: { NeonQuotaReader.locateOnDisk(home: NSHomeDirectory()) })
+        let scope = ToolProcess.GroupScope()
+        self.init(config: config, defaults: defaults, now: now, read: read ?? Self.liveRead(scope),
+                  locateOnDisk: { NeonQuotaReader.locateOnDisk(home: NSHomeDirectory()) }, processScope: scope)
     }
 
-    init(config: ConfigStore, defaults: UserDefaults, now: @escaping () -> Date,
-         read: @escaping Read, locateOnDisk: @escaping @Sendable () -> NeonQuotaReader.Tool?) {
+    init(config: NeonQuotaPreferences, defaults: UserDefaults, now: @escaping () -> Date,
+         read: @escaping Read,
+         locateOnDisk: @escaping @Sendable () -> NeonQuotaReader.Tool? = { NeonQuotaReader.locateOnDisk(home: NSHomeDirectory()) },
+         isExecutable: @escaping @Sendable (NeonQuotaReader.Tool) -> Bool = { NeonQuotaReader.executable($0) },
+         waitForTick: @escaping @Sendable () async throws -> Void = { try await Task.sleep(for: .seconds(60)) },
+         processScope: ToolProcess.GroupScope? = nil) {
         self.config = config
         self.defaults = defaults
         self.now = now
         self.read = read
         self.locateOnDisk = locateOnDisk
+        self.isExecutable = isExecutable
+        self.waitForTick = waitForTick
+        self.processScope = processScope
         connected = config.config.neonConnected
     }
 
-    private static let liveRead: Read = { cached, previous in
-        let home = NSHomeDirectory()
-        let runner = ToolProcess.live
-        return NeonQuotaReader.read(cached: cached, previous: previous, home: home,
-                                   inherited: ProcessInfo.processInfo.environment, runner: runner,
-                                   locate: { NeonQuotaReader.locate(home: home, deep: $0, runner: runner) },
-                                   now: Date.init, isCancelled: { Task.isCancelled })
+    private static func liveRead(_ runner: ToolProcess.GroupScope) -> Read {
+        { cached, previous in
+            let home = NSHomeDirectory()
+            return NeonQuotaReader.read(cached: cached, previous: previous, home: home,
+                                       inherited: ProcessInfo.processInfo.environment, runner: runner,
+                                       locate: { NeonQuotaReader.locate(home: home, deep: $0, runner: runner) },
+                                       now: Date.init, isCancelled: { Task.isCancelled })
+        }
     }
 
     func start() {
-        guard !active else { return }
+        guard !active, !shuttingDown else { return }
         active = true
         startTimer()
         tick()
@@ -83,6 +102,32 @@ final class NeonQuotaStore: ObservableObject {
         timer = nil
         if worker != nil { lastAttempt = nil }
         cancelRead()
+    }
+
+    /// Returns false when there is no outstanding worker to wait for.
+    func deferQuitIfReading(_ done: @escaping @MainActor () -> Void) -> Bool {
+        shuttingDown = true
+        stop()
+        guard let worker else { return false }
+        let scope = processScope
+        let close = Task.detached(priority: .userInitiated) { scope?.close() }
+        var finished = false
+        func finish() {
+            guard !finished else { return }
+            finished = true
+            done()
+        }
+        let limit = Task {
+            do { try await Task.sleep(for: .milliseconds(2500)) } catch { return }
+            finish()
+        }
+        Task {
+            await close.value
+            _ = await worker.value
+            limit.cancel()
+            finish()
+        }
+        return true
     }
 
     func panelOpened() {
@@ -108,6 +153,11 @@ final class NeonQuotaStore: ObservableObject {
 
     func disconnect() {
         cancelRead()
+        pendingAlerts.removeAll()
+        tool = nil
+        toolCheck = nil
+        toolName = nil
+        toolChecked = false
         timer?.cancel()
         timer = nil
         connected = false
@@ -126,7 +176,11 @@ final class NeonQuotaStore: ObservableObject {
         let id = UUID()
         toolCheck = id
         let lookup = locateOnDisk
-        let task = Task.detached(priority: .utility) { lookup() }
+        let cached = tool
+        let isExecutable = self.isExecutable
+        let task = Task.detached(priority: .utility) {
+            cached.flatMap { isExecutable($0) ? $0 : nil } ?? lookup()
+        }
         Task { [weak self] in
             let found = await task.value
             guard let self, toolCheck == id else { return }
@@ -138,10 +192,12 @@ final class NeonQuotaStore: ObservableObject {
 
     private func startTimer() {
         guard active, connected, timer == nil else { return }
+        let waitForTick = self.waitForTick
         timer = Task { [weak self] in
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(60)) } catch { return }
-                self?.tick()
+                do { try await waitForTick() } catch { return }
+                guard !Task.isCancelled, let self else { return }
+                tick()
             }
         }
     }
@@ -166,12 +222,12 @@ final class NeonQuotaStore: ObservableObject {
         generation = UUID()
         worker?.cancel()
         pendingRead = nil
-        pendingAlerts.removeAll()
         connecting = false
         refreshing = false
     }
 
     private func readIfIdle(_ kind: ReadKind) {
+        guard !shuttingDown else { return }
         if let worker {
             // Keep the slot until the cancelled task and its process group have finished.
             if worker.isCancelled {
@@ -267,19 +323,29 @@ final class NeonQuotaStore: ObservableObject {
             return
         }
         saveRecords(next)
+        for alert in plan.alerts { offer(alert) }
+    }
+
+    private func offer(_ alert: NeonQuota.Alert) {
+        guard pendingAlerts[alert.key] == nil else { return }
         let generation = self.generation
-        for alert in plan.alerts where pendingAlerts[alert.key] == nil {
-            let delivery = UUID()
-            pendingAlerts[alert.key] = delivery
-            deliver(alert, { [weak self] in
-                guard let self, self.generation == generation, pendingAlerts[alert.key] == delivery else { return false }
-                return canDeliver(alert)
-            }, { [weak self] delivered in
-                guard let self, self.generation == generation, pendingAlerts[alert.key] == delivery else { return }
-                pendingAlerts[alert.key] = nil
-                if delivered { recordDelivery(alert) }
-            })
-        }
+        let delivery = UUID()
+        pendingAlerts[alert.key] = delivery
+        deliver(alert, { [weak self] in
+            guard let self, self.generation == generation, pendingAlerts[alert.key] == delivery else { return false }
+            return canDeliver(alert)
+        }, { [weak self] delivered in
+            guard let self, pendingAlerts[alert.key] == delivery else { return }
+            pendingAlerts[alert.key] = nil
+            if delivered { recordDelivery(alert) }
+            guard active, connected, config.config.neonNotify, let snapshot else { return }
+            let plan = NeonQuota.planAlerts(snapshot, records: records ?? [:], now: now())
+            if let pending = plan.alerts.first(where: {
+                $0.key == alert.key && ($0.level != alert.level || !NeonQuota.sameCycle($0.cycleEnd, alert.cycleEnd))
+            }) {
+                offer(pending)
+            }
+        })
     }
 
     private func canDeliver(_ alert: NeonQuota.Alert) -> Bool {
