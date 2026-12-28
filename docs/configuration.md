@@ -173,6 +173,13 @@ Settings → Tray → Projects (connections are under Integrations).
 | `projectsPinned` | object | `{}` | Lowercased GitHub login → sorted list of pinned item ids. Written by the pin button |
 | `projectsSnoozed` | object | `{}` | Lowercased GitHub login → (item id → date it was snoozed until). Written by Snooze and Undo |
 
+Settings → Integrations → Neon.
+
+| Key | Type | Default | Meaning |
+|---|---|---|---|
+| `neonConnected` | bool | `false` | Read Neon usage using the existing Neon CLI session. Set by Connect after a successful read and cleared by Disconnect |
+| `neonNotify` | bool | `true` | Notify when Free plan quota runs low. Needs the Notifications permission |
+
 ## `language`
 
 Interface language: `"system"` (default, follows the first preferred language of macOS; Spanish if it is Spanish, English otherwise), `"en"` or `"es"`. Any other value becomes `"system"`. Set in Settings → General → Language. Most texts switch at once; menus and tray names built at launch switch after reopening Cala.
@@ -199,6 +206,7 @@ Small state that is not a setting. `defaults delete local.cala` removes all of i
 | `deniedAppMenuDataPaths` | array of strings | App-data paths macOS refused to let Cala read for app menus. Only read and written on macOS 27 or later |
 | `cleanup.lastCompletedScanSeconds` | number | How long the last completed Free up space scan took, used to estimate progress |
 | `projectsTokenIgnored.vercel`, `projectsTokenIgnored.sentry` | array of strings | Keychain entries of older tokens the helper cannot read, set aside per provider |
+| `neonAlertRecords` | data (JSON) | Most severe Neon notification already sent per project and metric in its cycle. Cleared on disconnect |
 | `projectsLegacyTokenRetired.vercel`, `projectsLegacyTokenRetired.sentry` | bool | The token saved by an older version was removed after the new one was stored |
 | `mailKeychainMigrated.<account id>` | string | Identity (code hash) of the Keychain helper that stored that Mail account's password; a different value means macOS may ask again |
 | `loginFocusDirectSwitchFailed` | bool | Switching users directly failed once; the User tray settings then offer the login-focus helper |

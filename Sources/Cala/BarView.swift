@@ -501,7 +501,7 @@ struct TrayItemFace: View {
         case trayServers:
             ServersTrayGlyph(count: servers.count)
         case trayProjects:
-            ProjectsTrayGlyph()
+            ProjectsTrayGlyph(slot: slot)
         case trayMail:
             MailTrayGlyph(unread: mail.unreadCount)
         case trayTasks:
@@ -532,8 +532,9 @@ struct TrayItemFace: View {
         let service = ProjectsService.shared
         let now = Date()
         let title = ProjectsCore.trayTitle(service.snapshot.attentionCount,
-                                          partial: service.hasPartialSources(now: now))
-        return tx(title.english, title.spanish)
+                                          partial: service.hasActivitySource && service.hasPartialSources(now: now))
+        let base = tx(title.english, title.spanish)
+        return service.neon.bar.map { base + " · " + NeonText.tray($0) } ?? base
     case trayMail: return mailTrayTitle(MailService.shared.unreadCount)
     case trayTasks:
         let tasks = TasksService.shared

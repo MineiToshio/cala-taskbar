@@ -34,7 +34,7 @@ Gratis · Código visible · No requiere una cuenta de Cala · macOS 14 o más n
 
 **Docker** aparece en la bandeja cuando Cala detecta una instalación local. Haz clic en la ballena para gestionar contenedores, imágenes y volúmenes.
 
-**Para desarrolladores.** **Servidores locales** lista lo que escucha en un puerto de tu Mac (Next.js, Vite, Postgres…) con un botón para detenerlo. **Proyectos** reúne solicitudes de revisión, tus pull requests, checks fallidos, despliegues de Vercel e incidencias de Sentry de las cuentas que conectes en *Configuración → Integraciones*.
+**Para desarrolladores.** **Servidores locales** lista lo que escucha en un puerto de tu Mac (Next.js, Vite, Postgres…) con un botón para detenerlo. **Proyectos** reúne solicitudes de revisión, tus pull requests, checks fallidos, despliegues de Vercel e incidencias de Sentry. La pestaña **Neon** muestra la cuota gratuita que le queda a cada proyecto. Conecta tus cuentas en *Configuración → Integraciones*.
 
 **Uso de Claude y Codex.** Mira cuánto te queda de la cuota de 5 horas y de la semanal, cuándo se renueva, una previsión y un aviso antes de que se acabe. Conéctalo en *Configuración → Integraciones → Claude y Codex*.
 
@@ -167,7 +167,7 @@ La entrada antigua (cuenta = tu correo, sin `v2:`) se queda, porque macOS no dej
 ## Uso diario
 
 - **Configuración**: clic derecho en una zona vacía de la barra → *Configuración…*, haz clic en el icono de Cala en la barra de menús o vuelve a abrir Cala desde Aplicaciones. El icono siempre aparece cuando la barra está apagada. Con la barra encendida, aparece si Zonas está activa y su icono está habilitado en *Configuración → Zonas*.
-- **Módulos**: *Configuración → General → Qué hace Cala* muestra los interruptores, estados y accesos a Zonas, Barra de tareas, Selector de ventanas y Bandeja. Las páginas siguen disponibles con los módulos apagados y ofrecen la acción **Activar**. Abre **Integraciones** para configurar Correo, Tareas, Calendario, Claude y Codex, GitHub, Vercel y Sentry.
+- **Módulos**: *Configuración → General → Qué hace Cala* muestra los interruptores, estados y accesos a Zonas, Barra de tareas, Selector de ventanas y Bandeja. Las páginas siguen disponibles con los módulos apagados y ofrecen la acción **Activar**. Abre **Integraciones** para configurar Correo, Tareas, Calendario, Claude y Codex, GitHub, Vercel, Neon y Sentry.
 - **Bandeja:** pulsa y arrastra un icono de la bandeja en la barra para reordenarlo. En Configuración, arrastra desde el asa dentro de un grupo o entre **En la barra**, **En Más** y **Ocultos**. Puedes soltar al inicio de un grupo o en uno vacío. Las filas de CPU y memoria, Disco, Clima, Música, Proyectos, Usuario, Correo, Tareas y Claude y Codex abren un detalle con botón para volver al pulsar el chevrón o cualquier parte de la fila fuera del asa.
 - **Abrir al iniciar sesión**: se elige en la bienvenida o en *Configuración → General*. Aparece en *Ajustes del Sistema → General → Ítems de inicio*.
 - **Idioma**: español o inglés; por defecto, el de tu Mac. Se cambia en *Configuración → General → Idioma*.
@@ -183,7 +183,7 @@ Los permisos quedan listados en *Ajustes del Sistema → Privacidad y seguridad*
 
 ## Privacidad
 
-Las funciones de ventanas y distribuciones de Cala funcionan localmente. Las integraciones conectadas usan tus cuentas existentes. Claude y Codex pueden consultar el uso con sus proveedores y, cuando tu sesión de Claude Code está por vencer o ya venció, Cala puede pedirle a Claude Code que la renueve (envía un mensaje de una palabra a Claude y puede gastar un poco de tu plan), Tareas se sincroniza con Google, Clima pide el pronóstico a Open-Meteo (y, cuando usa la ubicación de tu Mac, le pide a Apple el nombre de la ciudad), Proyectos habla con GitHub, Vercel y Sentry con tus propias cuentas, YouTube Music se carga desde YouTube y Cala puede buscar actualizaciones en GitHub.
+Las funciones de ventanas y distribuciones de Cala funcionan localmente. Las integraciones conectadas usan tus cuentas existentes. Claude y Codex pueden consultar el uso con sus proveedores y, cuando tu sesión de Claude Code está por vencer o ya venció, Cala puede pedirle a Claude Code que la renueve (envía un mensaje de una palabra a Claude y puede gastar un poco de tu plan), Tareas se sincroniza con Google, Clima pide el pronóstico a Open-Meteo (y, cuando usa la ubicación de tu Mac, le pide a Apple el nombre de la ciudad), Proyectos habla con GitHub, Vercel y Sentry con tus propias cuentas y lee el consumo de Neon mediante Neon CLI (`neonctl` o `neon`), YouTube Music se carga desde YouTube y Cala puede buscar actualizaciones en GitHub.
 
 *Reportar un problema* muestra el mensaje, el correo de contacto opcional y la información técnica que elijas incluir. Tu mensaje y correo se envían tal como aparecen en la vista previa. Si Cala se cierra inesperadamente, por defecto te pregunta antes de enviar un resumen con detalles seleccionados del fallo y actividad estructurada reciente. La información técnica no incluye datos de Google Tasks ni de Calendar. Si tu versión no permite el envío, puedes **copiar el informe** y pegarlo en un [issue](https://github.com/MineiToshio/cala-taskbar/issues).
 

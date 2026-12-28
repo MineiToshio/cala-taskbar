@@ -23,6 +23,7 @@ settings = {
         musicYouTubeEnabled musicEmbeddedEnabled musicEmbeddedKeepReady
         musicFocusPlaylist musicPreferredSource
     """,
+    "Settings/NeonSettings.swift": "neonConnected neonNotify",
     "Settings/ProjectsSettings.swift": "projectsNotify preferredCodeEditor",
     "Settings/UsageSettings.swift": """
         usageEnabled usageClaudeEnabled usageCodexEnabled usageClaudeConfigDir usageCodexHome
@@ -71,8 +72,8 @@ hidden = keys_in(internal)
 all_keys = direct | external | hidden
 coding_block = (root / "Config.swift").read_text().split("enum CodingKeys", 1)[1].split("}", 1)[0]
 serialized = set(re.findall(r"\b\w+\b", coding_block.split("{", 1)[1])) - {"case"}
-if (len(direct), len(external), len(hidden), len(all_keys)) != (55, 7, 16, 78):
-    fail("expected 78 keys: 55 in Settings, 7 elsewhere in the UI, and 16 internal")
+if (len(direct), len(external), len(hidden), len(all_keys)) != (57, 7, 16, 80):
+    fail("expected 80 keys: 57 in Settings, 7 elsewhere in the UI, and 16 internal")
 if all_keys != serialized:
     fail(f"CodingKeys differ from audited keys: {sorted(all_keys ^ serialized)}")
 
@@ -89,13 +90,13 @@ for file in settings:
         if re.search(rf"\bconfig\.{key}\b", source):
             fail(f"{file} directly references {key}, which belongs outside Settings")
 
-print("PASS settings audit: 78/78 keys (55 Settings, 7 other UI, 16 internal)")
+print("PASS settings audit: 80/80 keys (57 Settings, 7 other UI, 16 internal)")
 details = (root / "Settings/SettingsDetails.swift").read_text()
 integrations = re.search(r"static let integrations: \[Self\] = \[([^]]+)\]", details)
-expected_integrations = {"mail", "tasks", "calendar", "usage", "github", "vercel", "sentry"}
+expected_integrations = {"mail", "tasks", "calendar", "usage", "github", "vercel", "neon", "sentry"}
 entries = re.findall(r"\.(\w+)", integrations[1]) if integrations else []
 if len(entries) != len(expected_integrations) or set(entries) != expected_integrations:
-    fail("expected distinct GitHub, Vercel and Sentry entries alongside existing integrations")
+    fail("expected distinct GitHub, Vercel, Neon and Sentry entries alongside existing integrations")
 home = details.split("var home: SettingsPane", 1)[1].split("var title:", 1)[0]
 routes = {pane: set(re.findall(r"\.(\w+)", cases))
           for cases, pane in re.findall(r"case ([^:]+): \.(\w+)", home)}
@@ -126,7 +127,9 @@ print("PASS settings audit: User has content with and without helper controls an
 tray_rows = tray.split("private func itemList", 1)[1].split("private func detailForItem", 1)[0]
 if re.search(r"\b(LoginFocusSetting|userRowHeight)\b", tray) or re.search(r"\btrayUser\b", tray_rows):
     fail("User must use the same Tray row layout as the other items")
-print("PASS settings audit: 7 integration detail routes and 9 Tray detail routes, including User")
+if not re.search(r"case \.neon: NeonSettings\(store: store\)", details):
+    fail("the Neon detail page must open Neon Settings")
+print("PASS settings audit: 8 integration detail routes and 9 Tray detail routes, including User")
 layout = (root / "TrayLayout.swift").read_text()
 for item in ("Weather", "Music"):
     if not re.search(rf'TrayItemInfo\(id: tray{item},[^\n]*\n[^\n]*defaultPlace: \.hidden\)', layout):

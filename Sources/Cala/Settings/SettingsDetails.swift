@@ -2,15 +2,15 @@ import AppKit
 import SwiftUI
 
 enum SettingsDetail: String, Identifiable {
-    case cpuMemory, disk, weather, music, projects, mail, tasks, calendar, usage, user, github, vercel, sentry
+    case cpuMemory, disk, weather, music, projects, mail, tasks, calendar, usage, user, github, vercel, neon, sentry
 
-    static let integrations: [Self] = [.mail, .tasks, .calendar, .usage, .github, .vercel, .sentry]
+    static let integrations: [Self] = [.mail, .tasks, .calendar, .usage, .github, .vercel, .neon, .sentry]
     var id: String { rawValue }
 
     var home: SettingsPane {
         switch self {
         case .cpuMemory, .disk, .weather, .music, .projects, .user: .tray
-        case .mail, .tasks, .calendar, .usage, .github, .vercel, .sentry: .integrations
+        case .mail, .tasks, .calendar, .usage, .github, .vercel, .neon, .sentry: .integrations
         }
     }
 
@@ -27,6 +27,7 @@ enum SettingsDetail: String, Identifiable {
         case .usage: TrayItems.usage.title
         case .user: TrayItems.user.title
         case .github: ProjectsSource.github.rawValue
+        case .neon: "Neon"
         case .vercel: ProjectsProvider.vercel.name
         case .sentry: ProjectsProvider.sentry.name
         }
@@ -45,6 +46,7 @@ enum SettingsDetail: String, Identifiable {
         case .usage: TrayItems.usage.symbol
         case .user: TrayItems.user.symbol
         case .github: "chevron.left.forwardslash.chevron.right"
+        case .neon: NeonText.symbol
         case .vercel: "triangle.fill"
         case .sentry: "exclamationmark.triangle"
         }
@@ -66,6 +68,7 @@ enum SettingsDetail: String, Identifiable {
         case .usage: tx("Local sessions and quota alerts", "Sesiones locales y alertas de cuota")
         case .github: tx("GitHub CLI session", "Sesión de GitHub CLI")
         case .vercel: tx("Deployments", "Despliegues")
+        case .neon: tx("Free plan quota left", "Cuota gratuita que queda")
         case .sentry: tx("Production issues", "Incidencias de producción")
         case .cpuMemory, .disk, .weather, .music, .projects, .user: ""
         }
@@ -83,6 +86,9 @@ enum SettingsDetail: String, Identifiable {
             tx("Upcoming events from the calendars in the taskbar clock.", "Próximos eventos de los calendarios del reloj de la barra de tareas.")
         case .usage:
             tx("Claude and Codex plan usage in one tray control.", "El uso de tus planes de Claude y Codex en un solo control de la bandeja.")
+        case .neon:
+            tx("See how much Free plan transfer and compute each project has left.",
+               "Mira cuánta transferencia y cómputo gratuitos le quedan a cada proyecto.")
         case .cpuMemory, .disk, .weather, .music, .projects, .user, .github, .vercel, .sentry: nil
         }
     }
@@ -103,14 +109,14 @@ struct IntegrationsPane: View {
                         VStack(alignment: .leading, spacing: 3) {
                             Text(detail.title).font(.system(size: 13, weight: .medium))
                             Text(caption(for: detail)).font(.system(size: 11.5)).foregroundStyle(.secondary)
-                                .lineLimit(1)
+                                .lineLimit(detail == .neon ? nil : 1)
                         }
                         Spacer(minLength: 8)
                         SettingsDetailChevron()
                     }
                     .padding(.leading, 16)
                     .padding(.trailing, SettingsDetailRowLayout.trailingInset)
-                    .frame(height: SettingsDetailRowLayout.height)
+                    .frame(minHeight: SettingsDetailRowLayout.height)
                     .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
@@ -139,6 +145,12 @@ struct IntegrationsPane: View {
     private func caption(for detail: SettingsDetail) -> String {
         if snapshot == nil {
             if detail == .github { return projects.githubStatus.settingsText }
+            if detail == .neon {
+                let neon = projects.neon
+                let status = neon.problem != nil ? tx("Needs attention", "Requiere atención")
+                    : neon.connected ? tx("Connected", "Conectado") : tx("Not connected", "Sin conectar")
+                return detail.integrationDescription + " · " + status
+            }
             if let provider = detail.projectsProvider {
                 return projects.settingsDisplayConnection(provider).settingsText(for: provider)
             }
@@ -193,6 +205,7 @@ struct SettingsDetailPage: View {
         case .user: LoginFocusSetting()
         case .github: ProjectsGitHubSettings()
         case .vercel: ProjectsTokenSettings(provider: .vercel)
+        case .neon: NeonSettings(store: store)
         case .sentry: ProjectsTokenSettings(provider: .sentry)
         }
     }

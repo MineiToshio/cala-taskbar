@@ -40,7 +40,10 @@ enum ProjectsSnapshots {
     static var measuredRows: Rows?
     static var appliedLayout: Layout?
 
-    private enum Tab: String { case activity = "Actividad", repos = "Repos", vercel = "Vercel" }
+    private enum Tab: String {
+        case activity = "Actividad", repos = "Repos", vercel = "Vercel", neon = "Neon"
+        var title: String { self == .activity ? tx("Activity", "Actividad") : rawValue }
+    }
     private enum Resize { case opening, settle, hold }
 
     private struct Sample {
@@ -179,10 +182,127 @@ enum ProjectsSnapshots {
         print("footerMaxYFromMore=\(moreFooter.maxY) availableHeight=666")
         standard.hide()
         try captureVercel(model: model, now: now, output: output)
+        try captureNeon(model: model, now: now, output: output)
         #endif
     }
 
     #if !PROJECTS_BEFORE
+    private static func captureNeon(model: TaskbarModel, now: Date, output: URL) throws {
+        let service = ProjectsService.shared
+        let readAt = now.addingTimeInterval(-12 * 60)
+        let end = now.addingTimeInterval(20 * 86_400)
+        func project(_ name: String, transfer: Double?, compute: Double? = 149_400, plan: NeonQuota.Plan = .free,
+                     cycleStart: Date? = nil, cycleEnd: Date? = nil, lastRead: Date? = nil,
+                     organization: String = "Fake Studio") -> NeonQuota.Project {
+            .init(id: "fixture-" + name, name: name, orgID: organization == "Fake Studio" ? "studio" : "labs",
+                  orgName: organization, plan: plan, transferBytes: transfer, computeSeconds: compute,
+                  cycle: .init(start: cycleStart, end: cycleEnd ?? end), readAt: lastRead ?? readAt)
+        }
+        func snapshot(_ projects: [NeonQuota.Project], unreadProjects: Int = 0,
+                      unreadOrgs: Int = 0) -> NeonQuota.Snapshot {
+            .init(projects: projects, orgCount: Set(projects.map(\.orgID)).count, unreadProjects: unreadProjects,
+                  unreadOrgs: unreadOrgs, readAt: projects.compactMap(\.readAt).max() ?? readAt)
+        }
+        let healthy = project("fake-blog", transfer: 120_000_000, organization: "Fake Labs")
+        let warning = project("fake-shop", transfer: 3_900_000_000)
+        let critical = project("fake-api", transfer: 4_600_000_000)
+        let limit = project("fake-warehouse", transfer: 4_100_000_000, compute: 360_000)
+        let mixed = snapshot([healthy, warning, limit])
+        let stale = project("fake-shop", transfer: 3_900_000_000, lastRead: now.addingTimeInterval(-4 * 3_600))
+        var unread = project("fake-importer", transfer: nil, compute: nil)
+        unread.readAt = nil
+        unread.cycle = nil
+        var long = warning
+        long.name = "fake-project-for-an-extraordinarily-long-import-and-reconciliation-pipeline-"
+            + "with-one-unbrokensegmentthatdoesnotfitinthewidthoftheprojectswindowevenwithoutspaces"
+        var unknown = project("fake-analytics", transfer: 1_500_000_000, compute: nil, plan: .unknown)
+        unknown.cycle = nil
+        let fixtures: [(String, NeonQuota.Snapshot?, NeonProblem?)] = [
+            ("mixed", mixed, nil),
+            ("healthy", snapshot([healthy]), nil),
+            ("warning", snapshot([warning]), nil),
+            ("critical", snapshot([critical]), nil),
+            ("limit", snapshot([limit]), nil),
+            ("pace", snapshot([project("fake-queue", transfer: 1_500_000_000, compute: 50_000,
+                                       cycleStart: readAt.addingTimeInterval(-3 * 86_400))]), nil),
+            ("stale-error", snapshot([stale]), .offline),
+            ("cycle-ended", snapshot([project("fake-archive", transfer: 4_800_000_000, cycleEnd: now)]), nil),
+            ("paid", snapshot([project("fake-index", transfer: 12_400_000_000, plan: .other)]), nil),
+            ("unknown-plan", snapshot([unknown]), nil),
+            ("partial", snapshot([healthy, unread], unreadProjects: 1, unreadOrgs: 1), nil),
+            ("session-expired", snapshot([warning]), .signedOut),
+            ("empty", snapshot([]), nil),
+            ("loading", nil, nil),
+            ("long-name", snapshot([long]), nil)
+        ]
+        let flyout = FlyoutController(model: model) { _, _, _ in }
+        defer { flyout.stop() }
+        for variant in ProjectsSettingsSnapshots.NeonVariant.all {
+            let directory = try variant.directory(in: output)
+            appLanguageOverride = variant.language
+            ConfigStore.shared.config.theme = variant.dark ? "system" : "snow"
+            service.publishNeonOnlyFixture()
+            for (name, value, problem) in fixtures {
+                service.neon.publishFixture(value, now: now, problem: problem, refreshing: name == "loading")
+                open(flyout, barTop: 74, room: 1_012, budget: 912, appearance: variant.appearance)
+                let sample = try capture("tab-" + name, flyout, directory, tab: .neon, repos: 0, resize: .opening)
+                precondition(tabActions.isEmpty, "Neon opens without a selector when it is the only connection")
+                let hasOverflow = scrollViews(in: flyout.projectsHost).contains { scroll in
+                    (scroll.documentView?.bounds.height ?? 0) > scroll.contentView.bounds.height + 1
+                }
+                precondition(!hasOverflow, "\(name): the fixture must show the full row")
+                precondition(sample.frame.height <= 1_012, "The panel must fit in the room above the bar")
+                flyout.hide()
+            }
+
+            service.publishFixture(fixture(now: now), now: readAt)
+            service.publishVercelTokenFixture()
+            service.neon.publishFixture(snapshot([long]), now: now)
+            // Open a new pane after switching from Neon-only to multiple connections.
+            let activityFlyout = FlyoutController(model: model) { _, _, _ in }
+            defer { activityFlyout.stop() }
+            open(activityFlyout, barTop: 74, room: 1_012, budget: 912, appearance: variant.appearance)
+            _ = try capture("activity-summary", activityFlyout, directory, tab: .activity, repos: 11, resize: .opening)
+            guard let selectNeon = tabActions[Tab.neon.title] else { throw SnapshotError("Missing Neon selector") }
+            selectNeon()
+            _ = try capture("tab-with-selector", activityFlyout, directory, tab: .neon, repos: 11)
+            service.neon.publishFixture(nil, now: now, connected: false)
+            _ = try capture("activity-after-disconnect", activityFlyout, directory, tab: .activity, repos: 11)
+            activityFlyout.hide()
+
+            // With no other source or pending items, the title says 0 pending and only appends Neon when shown.
+            service.publishNeonOnlyFixture()
+            let columns: [(String, NeonQuota.Project, Int?)] = [
+                ("normal", healthy, nil), ("indicator", warning, 22), ("critical", critical, 8),
+                ("limit", limit, 0), ("stale", stale, 22)
+            ]
+            var normalWidth: CGFloat?
+            for (name, project, percent) in columns {
+                service.neon.publishFixture(snapshot([project]), now: now)
+                precondition(service.neon.bar?.leftPercent == percent, "Unexpected tray percentage for \(name)")
+                if name == "stale" { precondition(service.neon.bar?.stale == true) }
+                if name == "indicator" {
+                    let title = trayItemTitle(trayProjects, currentWeather: nil, weatherUnit: .celsius)
+                    precondition(title == tx("Projects · 0 pending · Neon: fake-shop, 22% of transfer left",
+                                            "Proyectos · 0 pendientes · Neon: fake-shop, queda 22% de transferencia"))
+                }
+                let bar = TrayView(model: model).item(trayProjects)
+                    .frame(height: ConfigStore.shared.barHeight)
+                    .background(FlyoutStyle.surface(dark: variant.dark))
+                let size = try ProjectsSettingsSnapshots.captureView(bar, name: "bar-" + name, output: directory,
+                                                                     appearance: variant.appearance)
+                if let normalWidth { precondition(size.width > normalWidth, "The Neon column must have room on the bar") }
+                if name == "normal" { normalWidth = size.width }
+                if name == "normal" || name == "indicator" {
+                    let more = TrayMoreCells(ids: [trayBright, trayProjects, trayBT], fm: FlyoutModel(), model: model)
+                        .padding(8).fixedSize(horizontal: true, vertical: false).themedPanel()
+                    _ = try ProjectsSettingsSnapshots.captureView(more, name: "more-" + name, output: directory,
+                                                                  appearance: variant.appearance)
+                }
+            }
+        }
+    }
+
     private static func captureVercel(model: TaskbarModel, now: Date, output: URL) throws {
         let decoder = JSONDecoder()
         func ms(_ minutes: Double) -> Int64 { Int64(now.addingTimeInterval(-minutes * 60).timeIntervalSince1970 * 1_000) }
@@ -611,9 +731,10 @@ enum ProjectsSnapshots {
         rowActions.removeAll()
     }
 
-    private static func open(_ flyout: FlyoutController, barTop: CGFloat, room: CGFloat, budget: CGFloat) {
+    private static func open(_ flyout: FlyoutController, barTop: CGFloat, room: CGFloat, budget: CGFloat,
+                             appearance: NSAppearance.Name = .aqua) {
         expectNewLayout(in: flyout)
-        flyout.openProjectsFixture(barTop: barTop, room: room, budget: budget)
+        flyout.openProjectsFixture(barTop: barTop, room: room, budget: budget, appearance: appearance)
     }
 
     private static func expireInteraction() {
@@ -634,7 +755,7 @@ enum ProjectsSnapshots {
                 throw SnapshotError("\(step): opening started an animation")
             }
             #endif
-            if let rows = measuredRows, rows.tab == tab.rawValue, rows.repos == repos,
+            if let rows = measuredRows, rows.tab == tab.title, rows.repos == repos,
                rows == appliedLayout?.rows, !flyout.projectsRefitQueued {
                 #if PROJECTS_BEFORE
                 if flyout.projectsNaturalHeight > 0 { return }
@@ -648,7 +769,7 @@ enum ProjectsSnapshots {
             }
             RunLoop.current.run(mode: .default, before: Date(timeIntervalSinceNow: 0.01))
         } while ProcessInfo.processInfo.systemUptime < deadline
-        throw SnapshotError("\(step): layout did not settle for \(tab.rawValue), \(repos) repos "
+        throw SnapshotError("\(step): layout did not settle for \(tab.title), \(repos) repos "
                             + "(measured: \(String(describing: measuredRows)), applied: \(String(describing: appliedLayout?.rows)))")
     }
 

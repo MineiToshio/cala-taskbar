@@ -14,9 +14,11 @@ if (( $# != 1 )); then
     exit 2
 fi
 output="${1:A}"
+mkdir -p "$output"
 
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/home/Library/Preferences"
 export CALA_PROJECTS_CHECK_SUPPORT="$work/support"
 mkdir -p "$CALA_PROJECTS_CHECK_SUPPORT/Cala"
 print '{"language":"es","theme":"snow"}' > "$CALA_PROJECTS_CHECK_SUPPORT/Cala/config.json"
@@ -69,7 +71,7 @@ sed -i '' -e '/^        let readingMail =/i\
 cat >> "$work/Flyout.swift" <<'SWIFT'
 
 extension FlyoutController {
-    func openProjectsFixture(barTop: CGFloat, room: CGFloat, budget: CGFloat) {
+    func openProjectsFixture(barTop: CGFloat, room: CGFloat, budget: CGFloat, appearance: NSAppearance.Name = .aqua) {
         let visibleHeight = budget + 90
         let visibleFrame = NSRect(x: -10_000, y: barTop + room + 14 - visibleHeight, width: 2_000, height: visibleHeight)
         #if PROJECTS_BEFORE
@@ -87,7 +89,7 @@ extension FlyoutController {
         preparePresentation(kind: trayProjects, barTop: barTop, centerX: visibleFrame.midX,
                             screenFrame: visibleFrame, visibleFrame: visibleFrame)
         #endif
-        panel.appearance = NSAppearance(named: .aqua)
+        panel.appearance = NSAppearance(named: appearance)
         panel.orderFrontRegardless()
     }
 
@@ -160,6 +162,13 @@ extension ProjectsService {
     }
 
     #if !PROJECTS_BEFORE
+    func publishNeonOnlyFixture() {
+        display = Display(status: .missing)
+        connections = [:]
+        snapshot = ProjectsSnapshot()
+        publishTokenState(.missing, for: .vercel)
+    }
+
     func publishVercelTokenFixture() {
         publishTokenState(.stored, for: .vercel)
     }
@@ -169,6 +178,34 @@ SWIFT
 
 files=(${(f)"$(/usr/bin/find Sources/Cala -type f -name '*.swift' | /usr/bin/grep -Ev '^Sources/Cala/(main|AppPaths|Flyout|ProjectsService|ProjectsViews)\.swift$')"})
 if [[ "$mode" == after ]]; then
+    # Fixture copies cannot run the Neon CLI or even look up an installation.
+    /usr/bin/sed -i '' 's@let neon = NeonQuotaStore()@let neon = NeonQuotaStore(config: .shared, defaults: .standard, now: Date.init, read: { _, _ in preconditionFailure("Unexpected Neon read") }, locateOnDisk: { preconditionFailure("Unexpected Neon tool lookup") })@' "$work/ProjectsService.swift"
+    if ! /usr/bin/grep -q 'Unexpected Neon read' "$work/ProjectsService.swift"; then
+        print -u2 'The Neon guard no longer matches ProjectsService.swift'
+        exit 1
+    fi
+    cp Sources/Cala/NeonQuotaStore.swift "$work/NeonQuotaStore.swift"
+    cat >> "$work/NeonQuotaStore.swift" <<'SWIFT'
+
+extension NeonQuotaStore {
+    func publishFixture(_ snapshot: NeonQuota.Snapshot?, now: Date, connected: Bool = true,
+                        problem: NeonProblem? = nil, toolName: String? = "neonctl",
+                        connecting: Bool = false, refreshing: Bool = false) {
+        precondition(!active && worker == nil && toolCheck == nil, "The Neon fixture must stay idle")
+        config.config.neonConnected = connected
+        self.connected = connected
+        self.snapshot = snapshot
+        self.problem = problem
+        self.toolName = toolName
+        self.connecting = connecting
+        self.refreshing = refreshing
+        toolChecked = true
+        updateBar(at: now)
+    }
+}
+SWIFT
+    files=(${files:#Sources/Cala/NeonQuotaStore.swift} "$work/NeonQuotaStore.swift")
+
     cp Sources/Cala/VercelTabStore.swift "$work/VercelTabStore.swift"
     cat >> "$work/VercelTabStore.swift" <<'SWIFT'
 
@@ -257,7 +294,7 @@ if [[ "$inserted" != 3 ]]; then
     exit 1
 fi
 files=(${files:#Sources/Cala/ProjectsKeychain.swift} "$work/ProjectsKeychain.swift")
-if (( ${#files[(r)Sources/Cala/ProjectsKeychain.swift]} )) || (( ! ${#files[(r)$work/ProjectsKeychain.swift]} )); then
+if [[ -n "${files[(r)Sources/Cala/ProjectsKeychain.swift]-}" || -z "${files[(r)$work/ProjectsKeychain.swift]-}" ]]; then
     print -u2 'The Keychain guard copy was not swapped into the sources'
     exit 1
 fi
@@ -285,4 +322,4 @@ swiftc "${flags[@]}" -sdk "$sdk" -target "$(uname -m)-apple-macosx14.0" \
     -framework OpenDirectory -o "$work/projects-snapshots" \
     "$work/main.swift" "$work/AppPaths.swift" "$work/Flyout.swift" "$work/ProjectsService.swift" \
     "$work/ProjectsViews.swift" "$harness/Snapshots.swift" "${extra[@]}" "${files[@]}"
-"$work/projects-snapshots" "$output" -AppleShowScrollBars Always
+HOME="$work/home" CFFIXED_USER_HOME="$work/home" "$work/projects-snapshots" "$output" -AppleShowScrollBars Always

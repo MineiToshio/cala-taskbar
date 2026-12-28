@@ -34,7 +34,7 @@ Free · Source available · No Cala account required · macOS 14 or later · App
 
 **Docker** appears in the tray when Cala detects a local setup. Click the whale to manage containers, images and volumes.
 
-**For developers.** **Local servers** lists what is listening on a port on your Mac (Next.js, Vite, Postgres…) with a stop button. **Projects** gathers review requests, your pull requests, failed checks, Vercel deployments and Sentry issues from the accounts you connect in *Settings → Integrations*.
+**For developers.** **Local servers** lists what is listening on a port on your Mac (Next.js, Vite, Postgres…) with a stop button. **Projects** gathers review requests, your pull requests, failed checks, Vercel deployments and Sentry issues. Its **Neon** tab shows the Free plan quota left for each project. Connect your accounts in *Settings → Integrations*.
 
 **Claude and Codex usage.** See how much of your 5-hour and weekly quota is left, when it resets, a forecast and an alert before it runs out. Connect in *Settings → Integrations → Claude & Codex*.
 
@@ -167,7 +167,7 @@ The old entry (account = your email, without `v2:`) is left in place, because ma
 ## Everyday use
 
 - **Settings**: right-click an empty part of the bar → *Settings…*, click the Cala icon in the menu bar, or open Cala again from Applications. The icon always shows when the bar is off. With the bar on, it shows if Zones is active and its icon is enabled in *Settings → Zones*.
-- **Modules**: *Settings → General → What Cala does* shows switches, status and direct links for Zones, Taskbar, Window switcher and Tray. The same pages stay available when modules are off and offer an **Enable** action. Open **Integrations** for Mail, Tasks, Calendar, Claude & Codex, GitHub, Vercel and Sentry.
+- **Modules**: *Settings → General → What Cala does* shows switches, status and direct links for Zones, Taskbar, Window switcher and Tray. The same pages stay available when modules are off and offer an **Enable** action. Open **Integrations** for Mail, Tasks, Calendar, Claude & Codex, GitHub, Vercel, Neon and Sentry.
 - **Tray:** press and drag a tray icon in the bar to reorder it. In Settings, drag a handle within or between **In the bar**, **In More** and **Hidden** to set order and placement. Drop at the top of a group or into an empty one. The rows for CPU and memory, Disk, Weather, Music, Projects, User, Mail, Tasks and Claude & Codex open a detail with a back button when you click their chevron or anywhere outside the handle.
 - **Open at login**: chosen in the welcome or in *Settings → General*. It shows up in *System Settings → General → Login Items*.
 - **Language**: English or Spanish, following your Mac by default. Change it in *Settings → General → Language*.
@@ -183,7 +183,7 @@ Permissions stay listed in *System Settings → Privacy & Security*; you can rem
 
 ## Privacy
 
-Cala’s window and layout features run locally. Connected integrations use your existing accounts. Claude and Codex usage can query their providers and, when your Claude Code session is about to expire or has expired, Cala may ask Claude Code to renew it (this sends a one-word message to Claude and can use a little of your plan), Tasks syncs with Google, Weather asks Open-Meteo for the forecast (and, when it uses your Mac’s location, asks Apple for the city name), Projects talks to GitHub, Vercel and Sentry with your own accounts, YouTube Music loads from YouTube, and Cala can check GitHub for updates.
+Cala’s window and layout features run locally. Connected integrations use your existing accounts. Claude and Codex usage can query their providers and, when your Claude Code session is about to expire or has expired, Cala may ask Claude Code to renew it (this sends a one-word message to Claude and can use a little of your plan), Tasks syncs with Google, Weather asks Open-Meteo for the forecast (and, when it uses your Mac’s location, asks Apple for the city name), Projects talks to GitHub, Vercel and Sentry with your own accounts and reads Neon usage through the Neon CLI (`neonctl` or `neon`), YouTube Music loads from YouTube, and Cala can check GitHub for updates.
 
 *Report a problem* shows your message, optional contact email and any technical details you choose to include. Your message and email are sent as previewed. After a crash, Cala asks by default before sending a summary with selected crash details and recent structured activity. The technical details contain no Google Tasks or Calendar data. If sending is unavailable in your build, you can **copy the report** and paste it in an [issue](https://github.com/MineiToshio/cala-taskbar/issues).
 

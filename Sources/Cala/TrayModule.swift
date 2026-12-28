@@ -118,7 +118,11 @@ final class TrayModule: CalaModule {
         case .music: MainActor.assumeIsolated { MusicService.shared.start(store: store) }
         case .docker: MainActor.assumeIsolated { DockerService.shared.start() }
         case .servers: MainActor.assumeIsolated { ServersService.shared.start() }
-        case .projects: MainActor.assumeIsolated { ProjectsService.shared.start(store: store) }
+        case .projects:
+            MainActor.assumeIsolated {
+                ProjectsService.shared.neon.deliver = NeonQuotaNotifier.deliver
+                ProjectsService.shared.start(store: store)
+            }
         case .usage:
             let visible = usageVisible
             UsageService.shared.start(store: store, visible: visible)

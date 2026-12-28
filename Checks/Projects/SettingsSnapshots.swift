@@ -73,6 +73,91 @@ enum ProjectsSettingsSnapshots {
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
         appLanguageOverride = "es"
         for fixture in fixtures { try capture(fixture, output) }
+        try captureNeon(output)
+    }
+
+    struct NeonVariant {
+        let language: String
+        let dark: Bool
+
+        static let all = ["en", "es"].flatMap { language in
+            [false, true].map { NeonVariant(language: language, dark: $0) }
+        }
+
+        var appearance: NSAppearance.Name { dark ? .darkAqua : .aqua }
+
+        func directory(in output: URL) throws -> URL {
+            let name = language + (dark ? "-dark" : "-light")
+            let directory = output.appendingPathComponent("neon").appendingPathComponent(name)
+            try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+            return directory
+        }
+    }
+
+    private static func captureNeon(_ output: URL) throws {
+        let now = Date()
+        let store = ConfigStore.shared
+        let neon = ProjectsService.shared.neon
+        let pageFixture = SettingsSnapshot(modules: .init(bar: true, switcher: true, tray: true, zones: true),
+                                           layouts: .init(layouts: []), mail: MailService.snapshot())
+        let projects = (1...5).map {
+            NeonQuota.Project(id: "fixture-\($0)", name: "fake-project-\($0)", orgID: "org-fixture", orgName: "Fake Studio",
+                              plan: .free, transferBytes: 0, computeSeconds: 0, readAt: now)
+        }
+        let snapshot = NeonQuota.Snapshot(projects: projects, orgCount: 1, unreadProjects: 0, unreadOrgs: 0, readAt: now)
+        let states: [(name: String, connected: Bool, tool: String?, problem: NeonProblem?)] = [
+            ("no-cli", false, nil, nil), ("cli-installed", false, "neon", nil), ("connecting", false, "neonctl", nil),
+            ("connected", true, "neonctl", nil), ("session-expired", true, "neonctl", .signedOut),
+            ("no-node", true, "neonctl", .nodeMissing), ("projects-hidden", true, "neonctl", nil),
+            ("cli-removed", true, nil, .toolMissing), ("outdated-node", true, "neon", .nodeOutdated)
+        ]
+        for variant in NeonVariant.all {
+            let directory = try variant.directory(in: output)
+            appLanguageOverride = variant.language
+            for state in states {
+                store.config.trayLayout[trayProjects] = (state.name == "projects-hidden" ? TrayPlace.hidden : .bar).rawValue
+                neon.publishFixture(state.connected ? snapshot : nil, now: now, connected: state.connected,
+                                    problem: state.problem, toolName: state.tool, connecting: state.name == "connecting")
+                let page = SettingsDetailPage(detail: .neon, origin: .integrations, store: store, back: {}, open: { _ in })
+                    .environment(\.settingsSnapshot, pageFixture)
+                    .padding(34)
+                    .frame(width: 640)
+                    .background(Color(nsColor: .windowBackgroundColor))
+                _ = try captureView(page, name: "settings-" + state.name, output: directory, appearance: variant.appearance)
+            }
+        }
+    }
+
+    static func captureView(_ view: some View, name: String, output: URL, appearance: NSAppearance.Name) throws -> CGSize {
+        let host = NSHostingView(rootView: view.fixedSize()
+            .environment(\.colorScheme, appearance == .darkAqua ? .dark : .light))
+        let look = NSAppearance(named: appearance)
+        host.appearance = look
+        let window = NSWindow(contentRect: NSRect(x: -10_000, y: -10_000, width: 640, height: 480),
+                              styleMask: [.borderless], backing: .buffered, defer: false)
+        window.appearance = look
+        window.contentView = host
+        window.orderFrontRegardless()
+        defer { window.orderOut(nil) }
+        for _ in 0..<3 {
+            RunLoop.current.run(until: Date().addingTimeInterval(0.06))
+            host.layoutSubtreeIfNeeded()
+            let size = host.fittingSize
+            window.setContentSize(NSSize(width: ceil(size.width), height: ceil(size.height)))
+        }
+        host.layoutSubtreeIfNeeded()
+        let bounds = host.bounds
+        guard bounds.width > 0, bounds.height > 0,
+              let bitmap = host.bitmapImageRepForCachingDisplay(in: bounds) else {
+            throw SnapshotError(description: "\(name): no bitmap for \(bounds)")
+        }
+        host.cacheDisplay(in: bounds, to: bitmap)
+        guard let data = bitmap.representation(using: .png, properties: [:]) else {
+            throw SnapshotError(description: "\(name): no PNG representation")
+        }
+        try data.write(to: output.appendingPathComponent(name + ".png"))
+        print("fixture=\(name) size=\(Int(bounds.width))x\(Int(bounds.height))")
+        return bounds.size
     }
 
     private static func capture(_ fixture: Fixture, _ output: URL) throws {

@@ -467,7 +467,9 @@ struct TrayMoreCells: View {
 
     /// Slots an item takes: Claude and Codex together take two, one per service.
     private func span(_ id: String) -> Int {
-        id == trayUsage ? max(1, min(2, model.usage.filter(\.available).count)) : 1
+        if id == trayUsage { return max(1, min(2, model.usage.filter(\.available).count)) }
+        if id == trayProjects, projects.neon.bar != nil { return 2 }
+        return 1
     }
 
     /// Drag an icon to reorder More, like the bar: it follows the pointer, the others make room, and the order saves
