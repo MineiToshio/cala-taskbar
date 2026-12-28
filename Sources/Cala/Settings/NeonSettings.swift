@@ -21,6 +21,7 @@ struct NeonSettingsCard: View {
 
     let status: Status
     let toolName: String?
+    let toolChecked: Bool
     let projectsHidden: Bool
     var trayEnabled = true
     var refreshing = false
@@ -29,6 +30,7 @@ struct NeonSettingsCard: View {
     let check: () -> Void
     @Environment(\.colorScheme) private var scheme
     @State private var copied: String?
+    @State private var copyReset: Task<Void, Never>?
 
     static var notifyTitle: String {
         tx("Notify me when quota runs low", "Avisarme cuando quede poca cuota")
@@ -44,7 +46,7 @@ struct NeonSettingsCard: View {
             VStack(alignment: .leading, spacing: 13) {
                 if status != .connecting { statusLine }
                 if let issue = status.issue {
-                    Label(NeonText.problem(issue), systemImage: "exclamationmark.triangle")
+                    Label(NeonText.problem(issue, connected: status.isConnected), systemImage: "exclamationmark.triangle")
                         .foregroundStyle(NeonText.color(.warning, muted: false, dark: scheme == .dark))
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -57,7 +59,7 @@ struct NeonSettingsCard: View {
                     Text(tx("Disconnecting stops Cala from reading. It doesn’t sign you out of neonctl.",
                             "Al desconectar, Cala deja de leer. No cierra tu sesión de neonctl."))
                         .foregroundStyle(.secondary)
-                } else {
+                } else if toolChecked || toolName != nil || status == .connecting {
                     installStep
                     signInStep
                     Text(tx("3. Come back here and connect.", "3. Vuelve aquí y conecta."))
@@ -72,10 +74,14 @@ struct NeonSettingsCard: View {
                             .buttonStyle(.borderedProminent)
                             .settingsPointer()
                     }
+                } else {
+                    Text(tx("Looking for Neon CLI…", "Buscando Neon CLI…"))
+                        .foregroundStyle(.secondary)
                 }
                 if projectsHidden {
-                    Label(tx("Projects is hidden in the tray, so Cala isn’t reading Neon.",
-                             "Proyectos está oculto en la bandeja, así que Cala no lee Neon."), systemImage: "eye.slash")
+                    Label(tx("Projects is hidden in the tray, so Cala pauses automatic updates. Connect still reads your usage once.",
+                             "Proyectos está oculto en la bandeja y Cala pausa las actualizaciones automáticas. Conectar lee tu consumo una vez."),
+                          systemImage: "eye.slash")
                         .foregroundStyle(.secondary)
                 }
                 Text(tx("Cala only reads your usage. The session belongs to neonctl, which may renew it; Cala never opens or stores it.",
@@ -86,6 +92,10 @@ struct NeonSettingsCard: View {
             .fixedSize(horizontal: false, vertical: true)
             .frame(maxWidth: .infinity, alignment: .leading)
             .padding(16)
+        }
+        .onDisappear {
+            copyReset?.cancel()
+            copied = nil
         }
     }
 
@@ -152,13 +162,26 @@ struct NeonSettingsCard: View {
     }
 
     private func command(_ value: String) -> some View {
-        HStack(spacing: 10) {
+        let confirmed = copied == value
+        return HStack(spacing: 10) {
             Text(value).font(.system(size: 12, design: .monospaced)).textSelection(.enabled)
-            Button(copied == value ? tx("Copied", "Copiado") : tx("Copy", "Copiar")) {
+            Button(confirmed ? tx("Copied", "Copiado") : tx("Copy", "Copiar")) {
+                copyReset?.cancel()
                 NSPasteboard.general.clearContents()
-                copied = NSPasteboard.general.setString(value, forType: .string) ? value : nil
+                guard NSPasteboard.general.setString(value, forType: .string) else {
+                    copied = nil
+                    return
+                }
+                copied = value
+                copyReset = Task { @MainActor in
+                    do { try await Task.sleep(for: .seconds(2)) } catch { return }
+                    guard !Task.isCancelled else { return }
+                    copied = nil
+                }
             }
             .settingsPointer()
+            .accessibilityLabel(confirmed ? tx("Copied command: \(value)", "Comando copiado: \(value)")
+                                          : tx("Copy command: \(value)", "Copiar comando: \(value)"))
         }
     }
 }
@@ -172,7 +195,7 @@ struct NeonSettings: View {
     var body: some View {
         let modules = snapshot?.modules ?? store.config.modules
         let connected = store.config.neonConnected
-        NeonSettingsCard(status: status(connected: connected), toolName: neon.toolName,
+        NeonSettingsCard(status: status(connected: connected), toolName: neon.toolName, toolChecked: neon.toolChecked,
                          projectsHidden: store.config.place(trayProjects) == .hidden,
                          trayEnabled: ModulePlan.effective(modules).tray, refreshing: neon.refreshing,
                          connect: neon.connect, disconnect: neon.disconnect, check: neon.refresh)

@@ -4,6 +4,7 @@ enum NeonText {
     static let symbol = "cylinder.split.1x2"
     static var openSettings: String { tx("Open Neon settings", "Abrir configuración de Neon") }
     static var reading: String { tx("Reading Neon projects…", "Leyendo los proyectos de Neon…") }
+    private static var staleData: String { tx("Stale data", "Datos vencidos") }
     static var footer: String {
         tx("Free plan limits, per project and cycle: 5 GB and 100 CU-h",
            "Límites del plan gratuito, por proyecto y ciclo: 5 GB y 100 CU-h")
@@ -92,7 +93,7 @@ enum NeonText {
             : tx("Couldn’t read \(count) organizations.", "No se pudieron leer \(count) organizaciones.")
     }
 
-    static func problem(_ problem: NeonProblem) -> String {
+    static func problem(_ problem: NeonProblem, connected: Bool = true) -> String {
         switch problem {
         case .toolMissing: tx("Neon CLI isn’t installed.", "Falta instalar Neon CLI.")
         case .nodeMissing: tx("Neon CLI needs Node.js, and Cala couldn’t find it.", "Neon CLI necesita Node.js y Cala no lo encontró.")
@@ -101,6 +102,9 @@ enum NeonText {
             tx("Your Neon session ended. Sign in again from Terminal.", "Tu sesión de Neon terminó. Vuelve a iniciarla en Terminal.")
         case .offline: tx("Couldn’t reach Neon. Check your connection.", "No se pudo conectar con Neon. Revisa tu conexión.")
         case .timeout: tx("Neon took too long to respond.", "Neon tardó demasiado en responder.")
+        case .rateLimited where !connected:
+            tx("Neon asked Cala to wait. Try connecting again later.",
+               "Neon pidió esperar. Vuelve a intentar conectar más tarde.")
         case .rateLimited:
             tx("Neon asked Cala to wait. It will try again later.", "Neon pidió esperar. Cala lo intentará más tarde.")
         case .unexpected:
@@ -112,16 +116,18 @@ enum NeonText {
         [.toolMissing, .nodeMissing, .nodeOutdated].contains(problem)
     }
 
-    static func summary(_ project: String, _ metric: NeonQuota.Metric, _ left: Int) -> String {
+    static func summary(_ project: String, _ metric: NeonQuota.Metric, _ left: Int, stale: Bool) -> String {
         let name = self.metric(metric).lowercased()
-        return tx("Neon · \(project) has the least left: \(left)% of \(name)",
-                  "Neon · \(project) es el que menos tiene: queda \(left)% de \(name)")
+        let text = tx("Neon · \(project) has the least left: \(left)% of \(name)",
+                      "Neon · \(project) es el que menos tiene: queda \(left)% de \(name)")
+        return stale ? text + " · " + staleData : text
     }
 
     static func tray(_ item: NeonQuota.BarItem) -> String {
         let name = metric(item.metric).lowercased()
-        return tx("Neon: \(item.projectName), \(item.leftPercent)% of \(name) left",
-                  "Neon: \(item.projectName), queda \(item.leftPercent)% de \(name)")
+        let text = tx("Neon: \(item.projectName), \(item.leftPercent)% of \(name) left",
+                      "Neon: \(item.projectName), queda \(item.leftPercent)% de \(name)")
+        return item.stale ? text + " · " + staleData : text
     }
 
     static func color(_ level: NeonQuota.Level, muted: Bool, dark: Bool) -> Color {
@@ -222,11 +228,18 @@ struct NeonQuotaTab: View {
                     measure(metric, of: project, freshness: freshness, reset: reset)
                 }
                 if project.plan == .free || project.cycle != nil { detail(reset) }
+                if project.lastReadFailed {
+                    Text(tx("Couldn’t update this project.", "No se pudo actualizar este proyecto."))
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(NeonText.color(.warning, muted: false, dark: dark))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                if project.lastReadFailed || freshness == .stale, let readAt = project.readAt {
+                    detail(NeonText.lastRead(readAt, now: now))
+                }
             }
             if freshness == .cycleEnded {
                 detail(tx("The cycle ended. Waiting for a new reading.", "El ciclo terminó. Esperando una lectura nueva."))
-            } else if freshness == .stale, let readAt = project.readAt {
-                detail(NeonText.lastRead(readAt, now: now))
             }
         }
         .modifier(NeonProjectCard())
@@ -312,14 +325,16 @@ struct NeonSummaryRow: View {
 
     var body: some View {
         if let left = meter.leftPercent {
+            let stale = NeonQuota.freshness(project, now: now) == .stale
             Button(action: action) {
                 HStack(spacing: 8) {
                     Image(systemName: NeonText.symbol)
-                        .foregroundStyle(NeonText.color(meter.level, muted: NeonQuota.freshness(project, now: now) != .current,
-                                                        dark: scheme == .dark))
-                    Text(NeonText.summary(project.name, meter.metric, left)).fixedSize(horizontal: false, vertical: true)
+                        .foregroundStyle(NeonText.color(meter.level, muted: stale, dark: scheme == .dark))
+                        .accessibilityHidden(true)
+                    Text(NeonText.summary(project.name, meter.metric, left, stale: stale))
+                        .fixedSize(horizontal: false, vertical: true)
                     Spacer(minLength: 0)
-                    Image(systemName: "chevron.right").foregroundStyle(.secondary)
+                    Image(systemName: "chevron.right").foregroundStyle(.secondary).accessibilityHidden(true)
                 }
                 .font(.system(size: 11.5, weight: .medium))
                 .modifier(NeonProjectCard())

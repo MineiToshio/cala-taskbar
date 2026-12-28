@@ -248,7 +248,7 @@ struct ProjectsPane: View {
     @ObservedObject private var vercel = ProjectsService.shared.vercelTab
     @Environment(\.colorScheme) private var scheme
     @Environment(\.colorSchemeContrast) private var contrast
-    @State private var tab = Tab.activity
+    @State private var selectedTab: Tab? = .activity
     @State private var expanded: String?
     @State private var dismissedReviews = false
     @State private var contentHeight: CGFloat?
@@ -262,7 +262,7 @@ struct ProjectsPane: View {
     @State private var openDomains: Set<String> = []
 
     private struct RouteState: Equatable {
-        let tab: Tab
+        let tab: Tab?
         let route: VercelCore.Route?
         let active: VercelCore.Route?
     }
@@ -277,6 +277,10 @@ struct ProjectsPane: View {
         if hasVercelToken { tabs.append(.vercel) }
         if service.neon.connected { tabs.append(.neon) }
         return tabs
+    }
+    private var tab: Tab? {
+        if let selectedTab, visibleTabs.contains(selectedTab) { return selectedTab }
+        return visibleTabs.first
     }
 
     private var card: Color { FlyoutStyle.card(dark: dark) }
@@ -300,7 +304,13 @@ struct ProjectsPane: View {
                 ScrollViewReader { proxy in
                     ScrollView {
                         VStack(alignment: .leading, spacing: 12) {
-                            if tab == .vercel {
+                            if !service.hasVisibleTabs {
+                                sourceWarning(now: now, settingUp: true)
+                                action(tx("Open Integrations", "Abrir Integraciones"), "puzzlepiece.extension", primary: true) {
+                                    NotificationCenter.default.post(name: .flyoutHide, object: nil)
+                                    SettingsWindowController.shared.show(pane: .integrations)
+                                }
+                            } else if tab == .vercel {
                                 vercelTab(now: now, proxy: proxy)
                             } else if tab == .neon {
                                 NeonQuotaTab(store: service.neon, now: now, openSettings: openNeonSettings, open: open)
@@ -394,22 +404,7 @@ struct ProjectsPane: View {
                 Text(age(updatedAt, now: now)).font(.system(size: 11)).monospacedDigit().foregroundStyle(muted)
                     .help(tab == .neon ? NeonText.lastRead(updatedAt, now: now) : refreshHelp)
             }
-            if tab == .neon ? service.neon.refreshing : (tab == .vercel ? vercel.refreshing : service.refreshing) {
-                ProgressView().controlSize(.mini).frame(width: 22, height: 22)
-                    .accessibilityLabel(tx("Refreshing", "Actualizando"))
-            } else {
-                headerButton("arrow.clockwise", title: tx("Refresh", "Actualizar")) {
-                    if tab == .vercel {
-                        fitAfterInteraction()
-                        vercel.refresh(force: true, projectID: activeRoute?.projectID)
-                    } else if tab == .neon {
-                        service.neon.refresh()
-                    } else {
-                        service.refresh()
-                    }
-                }
-                .disabled(tab == .vercel && (vercel.rateLimit?.retryAt ?? .distantPast) > now)
-            }
+            if tab != nil { refreshControl(now: now) }
             if tab == .neon {
                 headerButton("gearshape", title: NeonText.openSettings, action: openNeonSettings)
             } else {
@@ -420,11 +415,31 @@ struct ProjectsPane: View {
         .frame(minHeight: 24)
     }
 
+    @ViewBuilder private func refreshControl(now: Date) -> some View {
+        if tab == .neon ? service.neon.refreshing : (tab == .vercel ? vercel.refreshing : service.refreshing) {
+            ProgressView().controlSize(.mini).frame(width: 22, height: 22)
+                .accessibilityLabel(tx("Refreshing", "Actualizando"))
+        } else {
+            headerButton("arrow.clockwise", title: tx("Refresh", "Actualizar")) {
+                if tab == .vercel {
+                    fitAfterInteraction()
+                    vercel.refresh(force: true, projectID: activeRoute?.projectID)
+                } else if tab == .neon {
+                    service.neon.refresh()
+                } else {
+                    service.refresh()
+                }
+            }
+            .disabled(tab == .vercel && (vercel.rateLimit?.retryAt ?? .distantPast) > now)
+        }
+    }
+
     private var updatedAt: Date? {
         switch tab {
         case .activity, .repositories: service.updatedAt
         case .vercel: vercel.updatedAt
         case .neon: service.neon.snapshot?.readAt
+        case nil: nil
         }
     }
 
@@ -458,12 +473,20 @@ struct ProjectsPane: View {
     }
 
     private func normaliseTab() {
-        if !visibleTabs.contains(tab), let first = visibleTabs.first { selectTab(first) }
+        guard selectedTab != tab else { return }
+        if let tab {
+            selectTab(tab)
+        } else {
+            selectedTab = nil
+            expanded = nil
+            vercelRoute = nil
+            fitAfterInteraction()
+        }
     }
 
     private func selectTab(_ choice: Tab) {
         fitAfterInteraction()
-        tab = choice
+        selectedTab = choice
         expanded = nil
         vercelRoute = nil
         if choice == .vercel { vercel.refresh() }
@@ -924,10 +947,11 @@ struct ProjectsPane: View {
         }
     }
 
-    @ViewBuilder private func sourceWarning(now: Date) -> some View {
+    @ViewBuilder private func sourceWarning(now: Date, settingUp: Bool = false) -> some View {
         if service.hasPartialSources(now: now) {
             VStack(alignment: .leading, spacing: 5) {
-                Label(tx("Partial data", "Lectura parcial"), systemImage: "exclamationmark.triangle")
+                Label(settingUp ? tx("Set up Projects", "Configura Proyectos") : tx("Partial data", "Lectura parcial"),
+                      systemImage: settingUp ? "gearshape" : "exclamationmark.triangle")
                     .font(.system(size: 11.5, weight: .semibold)).foregroundStyle(color(.attention))
                 ForEach(ProjectsSource.allCases) { source in
                     let state = service.sourceState(source, now: now)

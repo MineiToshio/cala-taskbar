@@ -109,7 +109,9 @@ enum ProjectsSettingsSnapshots {
             ("no-cli", false, nil, nil), ("cli-installed", false, "neon", nil), ("connecting", false, "neonctl", nil),
             ("connected", true, "neonctl", nil), ("session-expired", true, "neonctl", .signedOut),
             ("no-node", true, "neonctl", .nodeMissing), ("projects-hidden", true, "neonctl", nil),
-            ("cli-removed", true, nil, .toolMissing), ("outdated-node", true, "neon", .nodeOutdated)
+            ("cli-removed", true, nil, .toolMissing), ("outdated-node", true, "neon", .nodeOutdated),
+            ("checking-cli", false, nil, nil), ("disconnected", false, "neonctl", nil),
+            ("connect-rate-limited", false, "neon", .rateLimited)
         ]
         for variant in NeonVariant.all {
             let directory = try variant.directory(in: output)
@@ -117,7 +119,8 @@ enum ProjectsSettingsSnapshots {
             for state in states {
                 store.config.trayLayout[trayProjects] = (state.name == "projects-hidden" ? TrayPlace.hidden : .bar).rawValue
                 neon.publishFixture(state.connected ? snapshot : nil, now: now, connected: state.connected,
-                                    problem: state.problem, toolName: state.tool, connecting: state.name == "connecting")
+                                    problem: state.problem, toolName: state.tool, connecting: state.name == "connecting",
+                                    checked: state.name != "checking-cli")
                 let page = SettingsDetailPage(detail: .neon, origin: .integrations, store: store, back: {}, open: { _ in })
                     .environment(\.settingsSnapshot, pageFixture)
                     .padding(34)

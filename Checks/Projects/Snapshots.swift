@@ -42,6 +42,7 @@ enum ProjectsSnapshots {
 
     private enum Tab: String {
         case activity = "Actividad", repos = "Repos", vercel = "Vercel", neon = "Neon"
+        case setup = ""
         var title: String { self == .activity ? tx("Activity", "Actividad") : rawValue }
     }
     private enum Resize { case opening, settle, hold }
@@ -209,6 +210,8 @@ enum ProjectsSnapshots {
         let limit = project("fake-warehouse", transfer: 4_100_000_000, compute: 360_000)
         let mixed = snapshot([healthy, warning, limit])
         let stale = project("fake-shop", transfer: 3_900_000_000, lastRead: now.addingTimeInterval(-4 * 3_600))
+        var failed = project("fake-shop", transfer: 3_900_000_000, lastRead: now.addingTimeInterval(-60 * 60))
+        failed.lastReadFailed = true
         var unread = project("fake-importer", transfer: nil, compute: nil)
         unread.readAt = nil
         unread.cycle = nil
@@ -230,6 +233,7 @@ enum ProjectsSnapshots {
             ("paid", snapshot([project("fake-index", transfer: 12_400_000_000, plan: .other)]), nil),
             ("unknown-plan", snapshot([unknown]), nil),
             ("partial", snapshot([healthy, unread], unreadProjects: 1, unreadOrgs: 1), nil),
+            ("last-read-failed", snapshot([healthy, failed], unreadProjects: 1), nil),
             ("session-expired", snapshot([warning]), .signedOut),
             ("empty", snapshot([]), nil),
             ("loading", nil, nil),
@@ -255,8 +259,27 @@ enum ProjectsSnapshots {
                 flyout.hide()
             }
 
-            service.publishFixture(fixture(now: now), now: readAt)
+            service.publishNeonOnlyFixture(githubStatus: .signedOut)
+            service.neon.publishFixture(snapshot([warning]), now: now)
+            let setupFlyout = FlyoutController(model: model) { _, _, _ in }
+            defer { setupFlyout.stop() }
+            open(setupFlyout, barTop: 74, room: 1_012, budget: 912, appearance: variant.appearance)
+            _ = try capture("tab-neon-only", setupFlyout, directory, tab: .neon, repos: 0, resize: .opening)
+            precondition(tabActions.isEmpty, "GitHub without a session must not add an Activity tab")
+            service.neon.publishFixture(nil, now: now, connected: false)
+            _ = try capture("setup-after-disconnect", setupFlyout, directory, tab: .setup, repos: 0)
+            precondition(!service.hasVisibleTabs && tabActions.isEmpty, "Setup must have no selectable tabs")
+            setupFlyout.hide()
+
+            service.publishFixture(fixture(now: now), now: now)
             service.publishVercelTokenFixture()
+            service.neon.publishFixture(snapshot([stale]), now: now)
+            let staleFlyout = FlyoutController(model: model) { _, _, _ in }
+            defer { staleFlyout.stop() }
+            open(staleFlyout, barTop: 74, room: 1_012, budget: 912, appearance: variant.appearance)
+            _ = try capture("activity-stale", staleFlyout, directory, tab: .activity, repos: 11, resize: .opening)
+            staleFlyout.hide()
+
             service.neon.publishFixture(snapshot([long]), now: now)
             // Open a new pane after switching from Neon-only to multiple connections.
             let activityFlyout = FlyoutController(model: model) { _, _, _ in }
@@ -293,6 +316,19 @@ enum ProjectsSnapshots {
                                                                      appearance: variant.appearance)
                 if let normalWidth { precondition(size.width > normalWidth, "The Neon column must have room on the bar") }
                 if name == "normal" { normalWidth = size.width }
+                if name == "stale" {
+                    let title = trayItemTitle(trayProjects, currentWeather: nil, weatherUnit: .celsius)
+                    precondition(title == tx("Projects · 0 pending · Neon: fake-shop, 22% of transfer left · Stale data",
+                                            "Proyectos · 0 pendientes · Neon: fake-shop, queda 22% de transferencia · Datos vencidos"))
+                    // The native tooltip needs a pointer on screen. Show its real label beneath the tray item.
+                    let help = VStack(alignment: .leading, spacing: 8) {
+                        bar
+                        Text(title ?? "").font(.system(size: 11)).fixedSize()
+                    }
+                    .padding(10).themedPanel()
+                    _ = try ProjectsSettingsSnapshots.captureView(help, name: "bar-stale-help", output: directory,
+                                                                  appearance: variant.appearance)
+                }
                 if name == "normal" || name == "indicator" {
                     let more = TrayMoreCells(ids: [trayBright, trayProjects, trayBT], fm: FlyoutModel(), model: model)
                         .padding(8).fixedSize(horizontal: true, vertical: false).themedPanel()

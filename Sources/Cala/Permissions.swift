@@ -40,8 +40,8 @@ enum PermissionKind: String, CaseIterable, Identifiable {
                             "Lista y conecta tus dispositivos Bluetooth vinculados desde la bandeja.")
         case .automation: tx("Counts and empties the Trash and restarts the Mac when you ask, through Finder. Music asks for a separate permission the first time it controls Chrome or Brave.",
                              "Cuenta y vacía la Papelera y reinicia el Mac cuando lo pides, a través de Finder. Música pide un permiso aparte la primera vez que controla Chrome o Brave.")
-        case .notifications: tx("Alerts you to project failures and when a Claude or Codex quota is about to run out.",
-                                "Te avisa cuando falla un proyecto o una cuota de Claude o Codex está por agotarse.")
+        case .notifications: tx("Cala can alert you to project failures and when Claude, Codex or Neon quota runs low.",
+                                "Cala puede avisarte cuando falla un proyecto o queda poca cuota de Claude, Codex o Neon.")
         }
     }
 

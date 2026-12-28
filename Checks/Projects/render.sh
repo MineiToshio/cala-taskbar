@@ -136,7 +136,9 @@ sed -e '/^struct ProjectsPane: View {/a\
                     }) { if ProjectsSnapshots.activeSource == fixtureSource { ProjectsSnapshots.appliedLayout = $0 } }\
 ' Sources/Cala/ProjectsViews.swift > "$work/ProjectsViews.swift"
 if [[ "$mode" == after ]]; then
-    sed -i '' -e '/^ *\.accessibilityAddTraits(selected ? \.isSelected : \[\])$/a\
+    sed -i '' -e 's/Rows(tab: tab.title,/Rows(tab: tab?.title ?? "",/' \
+        -e 's/rows: .init(tab: tab.title,/rows: .init(tab: tab?.title ?? "",/' \
+        -e '/^ *\.accessibilityAddTraits(selected ? \.isSelected : \[\])$/a\
                 .onAppear { if ProjectsSnapshots.activeSource == fixtureSource { ProjectsSnapshots.tabActions[choice.title] = select } }\
 ' -e '/^ *\.accessibilityValue(isOpen ? tx(/a\
             .onAppear { if ProjectsSnapshots.activeSource == fixtureSource { ProjectsSnapshots.rowActions[id] = toggle } }\
@@ -162,8 +164,8 @@ extension ProjectsService {
     }
 
     #if !PROJECTS_BEFORE
-    func publishNeonOnlyFixture() {
-        display = Display(status: .missing)
+    func publishNeonOnlyFixture(githubStatus: ProjectsGitHubStatus = .missing) {
+        display = Display(status: githubStatus)
         connections = [:]
         snapshot = ProjectsSnapshot()
         publishTokenState(.missing, for: .vercel)
@@ -198,7 +200,7 @@ extension NeonQuotaStore {
 
     func publishFixture(_ snapshot: NeonQuota.Snapshot?, now: Date, connected: Bool = true,
                         problem: NeonProblem? = nil, toolName: String? = "neonctl",
-                        connecting: Bool = false, refreshing: Bool = false) {
+                        connecting: Bool = false, refreshing: Bool = false, checked: Bool = true) {
         precondition(!active && worker == nil && toolCheck == nil, "The Neon fixture must stay idle")
         config.config.neonConnected = connected
         self.connected = connected
@@ -207,7 +209,7 @@ extension NeonQuotaStore {
         self.toolName = toolName
         self.connecting = connecting
         self.refreshing = refreshing
-        toolChecked = true
+        toolChecked = checked
         updateBar(at: now)
     }
 }
