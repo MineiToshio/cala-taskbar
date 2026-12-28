@@ -63,7 +63,7 @@ final class QuitNeon: @unchecked Sendable {
     }
 
     func shutdown() { scope.close() }
-    var stopped: Bool { probe.didKill && !scope.isOpen && !scope.register(getpid()) }
+    var stopped: Bool { probe.didKill && scope.spawn { (0, 0) }.1 == ECANCELED }
 }
 
 extension AppDelegate {

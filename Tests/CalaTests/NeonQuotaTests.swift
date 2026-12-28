@@ -933,6 +933,34 @@ extension NeonQuotaTests {
     }
 
     @MainActor
+    func testQuitStopsWaitingIfSpawnHoldsTheGroupLock() {
+        let probe = GroupProbe()
+        let scope = ToolProcess.GroupScope(killGroup: { probe.kill($0) })
+        let spawning = DispatchSemaphore(value: 0)
+        let release = DispatchSemaphore(value: 0)
+        let worker = DispatchGroup()
+        DispatchQueue.global().async(group: worker) {
+            _ = scope.spawn {
+                spawning.signal()
+                _ = release.wait(timeout: .now() + 3)
+                return (42, 0)
+            }
+        }
+        let ready = spawning.wait(timeout: .now() + 1)
+        XCTAssertEqual(ready, .success)
+        if ready == .success {
+            let started = ProcessInfo.processInfo.systemUptime
+            scope.close()
+            XCTAssertLessThan(ProcessInfo.processInfo.systemUptime - started, 1.5)
+            XCTAssertTrue(probe.killed.isEmpty)
+        }
+        release.signal()
+        XCTAssertEqual(worker.wait(timeout: .now() + 1), .success)
+        scope.close()
+        XCTAssertEqual(probe.killed, [42])
+    }
+
+    @MainActor
     func testQuitClosesLiveGroupsEvenWhenProjectsIsHidden() async throws {
         try await withPreferences { config, defaults in
             let gate = ReadGate([Self.success(0.92)])
@@ -940,7 +968,7 @@ extension NeonQuotaTests {
             let scope = ToolProcess.GroupScope(killGroup: { probe.kill($0) })
             let store = NeonQuotaStore(config: config, defaults: defaults, now: { Self.date }, read: { _, _ in
                 // Simulate the process group of a pending read without running a tool.
-                XCTAssertTrue(scope.register(42))
+                XCTAssertEqual(scope.spawn { (42, 0) }.1, 0)
                 return await gate.read()
             }, processScope: scope)
             await gate.pause()
@@ -948,8 +976,10 @@ extension NeonQuotaTests {
             try await waitUntil("Hidden connection did not start") { await gate.calls == 1 }
             store.shutdown()
             XCTAssertEqual(probe.killed, [42])
-            XCTAssertFalse(scope.isOpen)
-            XCTAssertFalse(scope.register(43))
+            XCTAssertEqual(scope.spawn {
+                XCTFail("Quit allowed another launch")
+                return (43, 0)
+            }.1, ECANCELED)
             store.shutdown()
             store.connect()
             let calls = await gate.calls
@@ -996,6 +1026,24 @@ extension NeonQuotaTests {
         }
     }
 
+    func testFailedDetailAfterMoveKeepsTheNameWithoutTheOldOrganizationUsage() throws {
+        let old = Self.project(used: 0.95, compute: 0.8, at: Self.date - 60)
+        let orgs = Self.orgsJSON.replacingOccurrences(of: "launch", with: "free")
+        let destination = "[{\"id\":\"\(old.id)\",\"name\":\"fake-renamed\"}]"
+        let runner = Runner(Self.output(orgs), Self.output("[]"), Self.output(destination), Self.output(timedOut: true))
+        guard case .success(let result, _) = read(runner, previous: Self.snapshot([old])) else {
+            return XCTFail("Expected a partial result")
+        }
+        let moved = try XCTUnwrap(result.projects.first)
+        XCTAssertEqual(moved.orgID, Self.otherOrgID)
+        XCTAssertEqual(moved.name, old.name)
+        XCTAssertNil(moved.transferBytes)
+        XCTAssertNil(moved.computeSeconds)
+        XCTAssertNil(moved.cycle)
+        XCTAssertNil(moved.readAt)
+        XCTAssertTrue(moved.lastReadFailed)
+    }
+
     func testAllTimedOutDetailsMoveBehindUnattemptedProjects() {
         var uptime: TimeInterval = 0
         let first = Runner(Self.output(Self.orgsJSON), Self.output(Self.listJSON), Self.output("<html>"),
@@ -1030,11 +1078,67 @@ extension NeonQuotaTests {
     }
 
     @MainActor
-    func testSignedOutGitHubAndLastTabAvailability() {
-        XCTAssertFalse(ProjectsService.hasActivitySource(github: .signedOut, connections: [:]))
-        XCTAssertFalse(ProjectsService.hasActivitySource(github: .signedOut, connections: [.sentry: .failed(.offline)]))
-        XCTAssertTrue(ProjectsService.hasActivitySource(github: .signedOut, connections: [.sentry: .connected]))
-        XCTAssertTrue(ProjectsService.hasActivitySource(github: .connected("fake-user"), connections: [:]))
+    func testProjectsWithoutNeonMatchesLegacyAvailabilityAndTabs() {
+        // Cover every status case, both classes of partial/failure, and the independent Vercel token flag.
+        let gitHub: [(ProjectsGitHubStatus, Bool)] = [
+            (.checking, false), (.missing, false), (.signedOut, true), (.connected("fake-user"), true),
+            (.failed(.offline), true), (.failed(.timeout), true), (.failed(.network), true)
+        ]
+        let scope = ProjectsScope(id: "fake-scope", label: nil)
+        let provider: [(ProjectsConnection?, Bool)] = [
+            (nil, false), (.checking, false), (.disconnected, false), (.connected, true),
+            (.partial([scope: .server]), true), (.partial([scope: .invalidToken]), true),
+            (.failed(.offline), true), (.failed(.timeout), true), (.failed(.network), true),
+            (.failed(.invalidToken), true)
+        ]
+        for (github, githubWasAvailable) in gitHub {
+            for (vercel, vercelWasAvailable) in provider {
+                for (sentry, sentryWasAvailable) in provider {
+                    let connections = [ProjectsProvider.vercel: vercel, .sentry: sentry].compactMapValues { $0 }
+                    let navigation = ProjectsService.navigation(github: github, connections: connections, neonConnected: false)
+                    let state = "\(github), Vercel \(String(describing: vercel)), Sentry \(String(describing: sentry))"
+                    XCTAssertEqual(navigation.available, githubWasAvailable || vercelWasAvailable || sentryWasAvailable, state)
+                    for hasVercelToken in [false, true] {
+                        // The first tab is also the legacy entry point for manual refresh.
+                        var tabs = navigation.activityTabs ? ["activity", "repositories"] : []
+                        if hasVercelToken { tabs.append("vercel") }
+                        XCTAssertEqual(tabs, hasVercelToken ? ["activity", "repositories", "vercel"] : ["activity", "repositories"], state)
+                    }
+                }
+            }
+        }
+    }
+
+    @MainActor
+    func testSignedOutGitHubOpensNeonWhenItIsTheOnlyConnection() {
+        let onlyNeon = ProjectsService.navigation(github: .signedOut, connections: [:], neonConnected: true)
+        XCTAssertTrue(onlyNeon.available)
+        XCTAssertFalse(onlyNeon.activityTabs)
+        let withSentry = ProjectsService.navigation(github: .signedOut, connections: [.sentry: .connected], neonConnected: true)
+        XCTAssertTrue(withSentry.activityTabs)
+    }
+
+    @MainActor
+    func testFirstFailedReadAfterRestartHasNoLastSuccessfulDate() async throws {
+        try await withPreferences { config, defaults in
+            config.config.neonConnected = true
+            let runner = Runner(Self.output(Self.orgsJSON), Self.output(Self.listJSON), Self.output(timedOut: true),
+                                Self.output(timedOut: true), Self.output(timedOut: true))
+            let failed = read(runner)
+            let nextRead = Self.date + 60
+            let gate = ReadGate([failed, Self.success(0.8, at: nextRead)])
+            let store = NeonQuotaStore(config: config, defaults: defaults, now: { Self.date }, read: { _, _ in await gate.read() })
+            defer { store.stop() }
+            store.start()
+            try await waitUntil("First read did not report its failure") { store.problem == .timeout && !store.refreshing }
+            let progress = try XCTUnwrap(store.snapshot)
+            XCTAssertNil(progress.readAt)
+            XCTAssertNotNil(progress.projects.first?.lastAttemptAt)
+            store.refresh()
+            try await waitUntil("Second read did not publish its successful date") {
+                !store.refreshing && store.snapshot?.readAt == nextRead
+            }
+        }
     }
 
     @MainActor

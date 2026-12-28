@@ -173,6 +173,12 @@ enum NeonQuotaReader {
                 var project = previous
                 let plan = NeonQuota.plan(project: nil, organization: org.plan)
                 project.plan = plan == .free && previous.readAt != nil && previous.plan != .free ? .unknown : plan
+                if previous.orgID != org.id {
+                    project.transferBytes = nil
+                    project.computeSeconds = nil
+                    project.cycle = nil
+                    project.readAt = nil
+                }
                 project.orgID = org.id
                 project.orgName = org.name
                 project.lastReadFailed = true
@@ -222,7 +228,7 @@ enum NeonQuotaReader {
             }
             try checkCancellation()
             let snapshot = NeonQuota.Snapshot(projects: projects, orgCount: orgs.count, unreadProjects: unreadProjects,
-                                              unreadOrgs: unreadOrgs, readAt: readAny ? now() : previous?.readAt ?? now())
+                                              unreadOrgs: unreadOrgs, readAt: readAny ? now() : previous?.readAt)
             if !readAny, let firstFailure { return .incomplete(snapshot, tool: tool, problem: firstFailure) }
             return .success(snapshot, tool: tool)
         } catch is CancellationError {

@@ -286,26 +286,20 @@ enum ToolProcess: ToolRunning {
         }
 
         func close() {
-            lock.withLock {
-                guard !closed else { return }
-                closed = true
-                pids.forEach(killGroup)
-            }
+            // A spawn can block in the filesystem. Quit must still reach the Dock cleanup.
+            guard lock.lock(before: .now + 0.5) else { return }
+            defer { lock.unlock() }
+            guard !closed else { return }
+            closed = true
+            pids.forEach(killGroup)
         }
 
-        var isOpen: Bool { lock.withLock { !closed } }
-
-        /// The launcher has not run the tool yet. A single nonblocking byte permits exec.
-        /// No spawn, pipe creation, file access or process wait runs under this lock.
-        func register(_ pid: pid_t, permit: Int32? = nil) -> Bool {
+        func spawn(_ launch: () -> (pid_t, Int32)) -> (pid_t, Int32) {
             lock.withLock {
-                guard !closed else { return false }
-                if let permit {
-                    var byte: UInt8 = 10
-                    guard Darwin.write(permit, &byte, 1) == 1 else { return false }
-                }
-                pids.insert(pid)
-                return true
+                guard !closed else { return (0, ECANCELED) }
+                let result = launch()
+                if result.1 == 0 { pids.insert(result.0) }
+                return result
             }
         }
 
@@ -326,12 +320,7 @@ enum ToolProcess: ToolRunning {
     private func run(_ c: ToolCommand, environment: [String: String], cwd: String,
                      isCancelled: () -> Bool, scope: GroupScope?) -> ToolOutput {
         let env = environment.merging(c.extraEnvironment) { _, extra in extra }
-        // A scoped launcher blocks on stdin before exec. If close races posix_spawn, the
-        // launcher gets EOF instead of permission, including if the app exits mid-spawn.
-        let executable = scope == nil ? c.executable : "/bin/sh"
-        let gate = scope == nil ? nil : Pipe()
-        let launcher = ["/bin/sh", "-c", #"IFS= read -r permit && exec "$@" </dev/null"#, "cala-tool"]
-        let argvStrings = (scope == nil ? [] : launcher) + [c.executable] + c.arguments
+        let argvStrings = [c.executable] + c.arguments
         let envStrings = env.map { "\($0.key)=\($0.value)" }
         guard c.executable.hasPrefix("/"), cwd.hasPrefix("/"), !cwd.utf8.contains(0),
               c.timeout.isFinite, c.timeout >= 0,
@@ -341,10 +330,6 @@ enum ToolProcess: ToolRunning {
             return Self.launchError(EINVAL)
         }
         if isCancelled() { return .init(status: 128 + SIGTERM, stdout: "", stderr: "", timedOut: false, launchFailed: false) }
-        if scope?.isOpen == false { return Self.launchError(ECANCELED) }
-        if let gate, fcntl(gate.fileHandleForWriting.fileDescriptor, F_SETFL, O_NONBLOCK) == -1 {
-            return Self.launchError(errno)
-        }
 
         let output = Pipe(), errors = Pipe()
         let stdout = output.fileHandleForReading.fileDescriptor
@@ -375,8 +360,7 @@ enum ToolProcess: ToolRunning {
         #endif
         let configuration = [
             chdirError,
-            gate.map { posix_spawn_file_actions_adddup2(&actions, $0.fileHandleForReading.fileDescriptor, STDIN_FILENO) }
-                ?? posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0),
+            posix_spawn_file_actions_addopen(&actions, STDIN_FILENO, "/dev/null", O_RDONLY, 0),
             posix_spawn_file_actions_adddup2(&actions, output.fileHandleForWriting.fileDescriptor, STDOUT_FILENO),
             posix_spawn_file_actions_adddup2(&actions, errors.fileHandleForWriting.fileDescriptor, STDERR_FILENO),
             posix_spawnattr_setflags(&attributes, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT)),
@@ -393,20 +377,13 @@ enum ToolProcess: ToolRunning {
         guard !argv.dropLast().contains(nil), !envp.dropLast().contains(nil) else { return Self.launchError(ENOMEM) }
 
         let deadline = ProcessInfo.processInfo.systemUptime + c.timeout
-        let (pid, spawnError) = WorktreeProcessUsage.spawn(executable) {
-            posix_spawn(&$0, executable, &actions, &attributes, &argv, &envp)
-        }
-        guard spawnError == 0 else { return Self.launchError(spawnError) }
-        if let scope, let gate {
-            let permitted = !isCancelled() && scope.register(pid, permit: gate.fileHandleForWriting.fileDescriptor)
-            gate.fileHandleForWriting.closeFile()
-            gate.fileHandleForReading.closeFile()
-            if !permitted {
-                kill(-pid, SIGKILL)
-                Self.reapInBackground(pid)
-                return Self.launchError(ECANCELED)
+        func launch() -> (pid_t, Int32) {
+            WorktreeProcessUsage.spawn(c.executable) {
+                posix_spawn(&$0, c.executable, &actions, &attributes, &argv, &envp)
             }
         }
+        let (pid, spawnError) = scope?.spawn(launch) ?? launch()
+        guard spawnError == 0 else { return Self.launchError(spawnError) }
         output.fileHandleForWriting.closeFile()
         errors.fileHandleForWriting.closeFile()
         return Self.collect(pid, stdout: stdout, stderr: stderr, stdoutLimit: c.stdoutLimit,
