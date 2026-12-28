@@ -60,10 +60,22 @@ final class ProjectsService: ObservableObject {
     private var githubAlertPending = false
     private var pendingDeployAlerts: [ProjectFailure] = []
 
-    var available: Bool { hasActivitySource || neon.connected }
+    var available: Bool { hasVisibleTabs }
+    var hasVisibleTabs: Bool { hasActivitySource || hasToken(.vercel) || neon.connected }
 
     var hasActivitySource: Bool {
-        (githubStatus != .missing && githubStatus != .checking) || connections.values.contains(where: \.canDisconnect)
+        Self.hasActivitySource(github: githubStatus, connections: connections)
+    }
+
+    static func hasActivitySource(github: ProjectsGitHubStatus,
+                                  connections: [ProjectsProvider: ProjectsConnection]) -> Bool {
+        if case .connected = github { return true }
+        return connections.values.contains {
+            switch $0 {
+            case .connected, .partial: !$0.needsTokenAction
+            case .checking, .disconnected, .failed: false
+            }
+        }
     }
 
     func sourceState(_ source: ProjectsSource, now: Date) -> ProjectsSourceState {

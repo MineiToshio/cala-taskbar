@@ -7,6 +7,10 @@ protocol NeonQuotaPreferences: AnyObject {
 
 extension ConfigStore: NeonQuotaPreferences {}
 
+extension NeonQuotaPreferences where Self == ConfigStore {
+    static var shared: ConfigStore { ConfigStore.shared }
+}
+
 @MainActor
 final class NeonQuotaStore: ObservableObject {
     typealias Deliver = @MainActor (_ alert: NeonQuota.Alert,
@@ -104,30 +108,11 @@ final class NeonQuotaStore: ObservableObject {
         cancelRead()
     }
 
-    /// Returns false when there is no outstanding worker to wait for.
-    func deferQuitIfReading(_ done: @escaping @MainActor () -> Void) -> Bool {
+    func shutdown() {
+        guard !shuttingDown else { return }
         shuttingDown = true
+        processScope?.close()
         stop()
-        guard let worker else { return false }
-        let scope = processScope
-        let close = Task.detached(priority: .userInitiated) { scope?.close() }
-        var finished = false
-        func finish() {
-            guard !finished else { return }
-            finished = true
-            done()
-        }
-        let limit = Task {
-            do { try await Task.sleep(for: .milliseconds(2500)) } catch { return }
-            finish()
-        }
-        Task {
-            await close.value
-            _ = await worker.value
-            limit.cancel()
-            finish()
-        }
-        return true
     }
 
     func panelOpened() {
@@ -169,10 +154,11 @@ final class NeonQuotaStore: ObservableObject {
         records = [:]
         defaults.removeObject(forKey: Self.recordsKey)
         updateBar(at: now())
+        checkTool()
     }
 
     func checkTool() {
-        guard toolCheck == nil else { return }
+        guard toolCheck == nil, !shuttingDown else { return }
         let id = UUID()
         toolCheck = id
         let lookup = locateOnDisk
@@ -274,6 +260,15 @@ final class NeonQuotaStore: ObservableObject {
         switch result.outcome {
         case .cancelled:
             return
+        case .incomplete(let value, let found, let failure):
+            snapshot = value
+            tool = found
+            toolCheck = nil
+            toolName = found.name
+            toolChecked = true
+            failures = min(failures + 1, 8)
+            problem = failure
+            log("neon: read failed \(failure)")
         case .failure(let failure):
             failures = min(failures + 1, 8)
             problem = failure
@@ -331,13 +326,16 @@ final class NeonQuotaStore: ObservableObject {
         let generation = self.generation
         let delivery = UUID()
         pendingAlerts[alert.key] = delivery
+        var sent = alert
         deliver(alert, { [weak self] in
-            guard let self, self.generation == generation, pendingAlerts[alert.key] == delivery else { return false }
-            return canDeliver(alert)
+            guard let self, self.generation == generation, pendingAlerts[alert.key] == delivery,
+                  let latest = currentAlert(for: alert) else { return false }
+            sent = latest
+            return true
         }, { [weak self] delivered in
             guard let self, pendingAlerts[alert.key] == delivery else { return }
             pendingAlerts[alert.key] = nil
-            if delivered { recordDelivery(alert) }
+            if delivered { recordDelivery(sent) }
             guard active, connected, config.config.neonNotify, let snapshot else { return }
             let plan = NeonQuota.planAlerts(snapshot, records: records ?? [:], now: now())
             if let pending = plan.alerts.first(where: {
@@ -348,24 +346,22 @@ final class NeonQuotaStore: ObservableObject {
         })
     }
 
-    private func canDeliver(_ alert: NeonQuota.Alert) -> Bool {
-        guard connected, config.config.neonNotify, let snapshot else { return false }
-        // Replan from the latest snapshot so an old callback cannot deliver an outdated level.
-        return NeonQuota.planAlerts(snapshot, records: records ?? [:], now: now()).alerts.contains {
-            $0.key == alert.key && $0.level == alert.level && NeonQuota.sameCycle($0.cycleEnd, alert.cycleEnd)
+    func currentAlert(for offer: NeonQuota.Alert) -> NeonQuota.Alert? {
+        guard connected, config.config.neonNotify, let snapshot else { return nil }
+        return NeonQuota.planAlerts(snapshot, records: records ?? [:], now: now()).alerts.first {
+            $0.key == offer.key && $0.level == offer.level && NeonQuota.sameCycle($0.cycleEnd, offer.cycleEnd)
         }
     }
 
     private func recordDelivery(_ alert: NeonQuota.Alert) {
+        // A confirmed alert may replace an older record even when Neon moved the cycle end back.
+        // A callback from an obsolete cycle must never overwrite the latest cycle.
+        guard let project = snapshot?.projects.first(where: {
+            NeonQuota.alertKey(projectID: $0.id, metric: alert.metric) == alert.key
+        }), let end = project.cycle?.end, NeonQuota.sameCycle(end, alert.cycleEnd) else { return }
         var next = records ?? [:]
-        if let saved = next[alert.key] {
-            if NeonQuota.sameCycle(saved.cycleEnd, alert.cycleEnd) {
-                guard alert.level > saved.level else { return }
-            } else if saved.cycleEnd > alert.cycleEnd {
-                return
-            }
-        }
-        next[alert.key] = .init(cycleEnd: alert.cycleEnd, level: alert.level)
+        if let saved = next[alert.key], NeonQuota.sameCycle(saved.cycleEnd, end), alert.level <= saved.level { return }
+        next[alert.key] = .init(cycleEnd: end, level: alert.level)
         saveRecords(next)
     }
 }

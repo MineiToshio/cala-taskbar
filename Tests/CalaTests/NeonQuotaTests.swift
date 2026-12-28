@@ -360,7 +360,9 @@ final class NeonQuotaTests: XCTestCase {
         XCTAssertEqual(result.unreadProjects, 1)
         XCTAssertEqual(result.projects.map(\.id), [Self.shopID, Self.blogID, oldLab.id])
         XCTAssertEqual(result.projects[0].readAt, Self.date)
-        XCTAssertEqual(result.projects.dropFirst(), [oldBlog, oldLab][...])
+        XCTAssertEqual(result.projects.dropFirst().map(\.readAt), [oldBlog.readAt, oldLab.readAt])
+        XCTAssertEqual(result.projects.dropFirst().map(\.lastReadFailed), [true, true])
+        XCTAssertEqual(result.projects.last?.plan, .other)
 
         let new = Runner(Self.output(Self.orgsJSON), Self.output(Self.listJSON), Self.output("[]"),
                          Self.output(Self.shopJSON), Self.output(timedOut: true))
@@ -368,7 +370,7 @@ final class NeonQuotaTests: XCTestCase {
         XCTAssertNil(partial.projects.last?.readAt)
         XCTAssertNil(partial.projects.last?.transferBytes)
         let allFail = Runner(Self.output(Self.orgsJSON), Self.output(timedOut: true), Self.output("<html>"))
-        XCTAssertEqual(read(allFail), .failure(.timeout))
+        guard case .incomplete(_, _, .timeout) = read(allFail) else { return XCTFail("Expected the first error") }
     }
 
     func testReaderAbortsOnSessionLossCancellationAndTruncatedOutput() {
@@ -782,12 +784,14 @@ extension NeonQuotaTests {
         try await withPreferences { config, defaults in
             let gate = ReadGate([Self.success(0.74), Self.success(0.74)])
             let checkedKnownPath = expectation(description: "Checks the executable from the previous read")
+            let checkedAfterDisconnect = expectation(description: "Looks on disk after disconnect")
+            let alternative = NeonQuotaReader.Tool(path: "/fake/bin/neon", searchPath: [])
             let store = NeonQuotaStore(config: config, defaults: defaults, now: { Self.date }, read: { cached, _ in
                 XCTAssertNil(cached)
                 return await gate.read()
             }, locateOnDisk: {
-                XCTFail("The executable from the previous read should be checked first")
-                return nil
+                checkedAfterDisconnect.fulfill()
+                return alternative
             }, isExecutable: {
                 XCTAssertEqual($0, Self.tool)
                 checkedKnownPath.fulfill()
@@ -800,8 +804,8 @@ extension NeonQuotaTests {
             await fulfillment(of: [checkedKnownPath], timeout: 1)
             XCTAssertEqual(store.toolName, Self.tool.name)
             store.disconnect()
-            XCTAssertNil(store.toolName)
-            XCTAssertFalse(store.toolChecked)
+            await fulfillment(of: [checkedAfterDisconnect], timeout: 1)
+            try await waitUntil("Disk lookup did not publish") { store.toolChecked && store.toolName == "neon" }
             store.connect()
             try await waitUntil("Reconnection did not finish") { store.connected }
         }
@@ -936,21 +940,147 @@ extension NeonQuotaTests {
             let scope = ToolProcess.GroupScope(killGroup: { probe.kill($0) })
             let store = NeonQuotaStore(config: config, defaults: defaults, now: { Self.date }, read: { _, _ in
                 // Simulate the process group of a pending read without running a tool.
-                XCTAssertEqual(scope.spawn { (42, 0) }.1, 0)
+                XCTAssertTrue(scope.register(42))
                 return await gate.read()
             }, processScope: scope)
             await gate.pause()
             store.connect()
             try await waitUntil("Hidden connection did not start") { await gate.calls == 1 }
-            var finished = false
-            XCTAssertTrue(store.deferQuitIfReading { finished = true })
-            XCTAssertFalse(finished)
-            try await waitUntil("Quit did not stop the process group") { probe.killed == [42] }
-            XCTAssertNotEqual(scope.spawn { XCTFail("Quit allowed another launch"); return (43, 0) }.1, 0)
+            store.shutdown()
+            XCTAssertEqual(probe.killed, [42])
+            XCTAssertFalse(scope.isOpen)
+            XCTAssertFalse(scope.register(43))
+            store.shutdown()
+            store.connect()
+            let calls = await gate.calls
+            XCTAssertEqual(calls, 1)
             await gate.release()
-            try await waitUntil("Quit did not finish when the worker stopped") { finished }
             XCTAssertFalse(store.connected)
-            XCTAssertFalse(store.deferQuitIfReading { XCTFail("Idle quit must not defer") })
+            XCTAssertEqual(probe.killed, [42])
+        }
+    }
+}
+
+extension NeonQuotaTests {
+    func testConfirmedMoveWinsAndFailedListsReconcilePlans() throws {
+        let freeOrg = #"{"id":"org-fake-00000001","name":"Fake Studio","plan":"launch"}"#
+        let otherOrg = #"{"id":"org-fake-00000002","name":"Fake Labs","plan":"free"}"#
+        let newList = "[{\"id\":\"\(Self.shopID)\"}]"
+        let contender = Runner(Self.output("[\(freeOrg),\(otherOrg)]"), Self.output(timedOut: true),
+                               Self.output(newList), Self.output(Self.shopJSON))
+        let shop = Self.project()
+        var blog = Self.project()
+        blog.id = Self.blogID
+        guard case .success(let result, _) = read(contender, previous: Self.snapshot([shop, blog])) else {
+            return XCTFail("Expected a partial result")
+        }
+        XCTAssertEqual(result.projects.map(\.id), [Self.shopID, Self.blogID])
+        XCTAssertEqual(result.projects.first?.orgID, Self.otherOrgID)
+        XCTAssertEqual(result.projects.last?.plan, .other)
+        XCTAssertEqual(result.projects.last?.lastReadFailed, true)
+        XCTAssertEqual(result.projects.last?.readAt, blog.readAt)
+    }
+
+    func testFailedDetailNeverPromotesOldPaidOrConflictingPlans() {
+        for plan in [NeonQuota.Plan.other, .unknown] {
+            let runner = Runner(Self.output(Self.orgsJSON), Self.output(Self.listJSON), Self.output("[]"),
+                                Self.output(Self.blogJSON), Self.output(timedOut: true))
+            let old = Self.project(used: 0.9, plan: plan, at: Self.date - 60)
+            guard case .success(let result, _) = read(runner, previous: Self.snapshot([old])) else {
+                return XCTFail("Expected a partial result")
+            }
+            XCTAssertEqual(result.projects.first?.plan, .unknown)
+            XCTAssertEqual(result.projects.first?.readAt, old.readAt)
+            XCTAssertEqual(result.projects.first?.lastReadFailed, true)
+            XCTAssertEqual(result.projects.last?.lastReadFailed, false)
+        }
+    }
+
+    func testAllTimedOutDetailsMoveBehindUnattemptedProjects() {
+        var uptime: TimeInterval = 0
+        let first = Runner(Self.output(Self.orgsJSON), Self.output(Self.listJSON), Self.output("<html>"),
+                           Self.output(timedOut: true))
+        first.onCall = { if $0 == 4 { uptime = 240 } }
+        guard case .incomplete(let saved, _, _) = read(first, uptime: { uptime }) else {
+            return XCTFail("Expected the failed attempt to preserve its progress")
+        }
+        XCTAssertNotNil(saved.projects.first?.lastAttemptAt)
+        XCTAssertNil(saved.projects.last?.lastAttemptAt)
+        let next = Runner(Self.output(Self.orgsJSON), Self.output(Self.listJSON), Self.output("[]"),
+                          Self.output(Self.blogJSON), Self.output(timedOut: true))
+        guard case .success(let result, _) = read(next, previous: saved) else { return XCTFail("Expected progress") }
+        XCTAssertEqual(next.calls[3].command.arguments[2], Self.blogID)
+        XCTAssertEqual(result.projects.last?.readAt, Self.date)
+        XCTAssertEqual(result.projects.first?.lastReadFailed, true)
+    }
+
+    func testLeastRemainingExcludesEndedCyclesAndIgnoresPaceRanking() throws {
+        var expired = Self.project(used: 1)
+        expired.cycle?.end = Self.date
+        var pace = Self.project(used: 0.2)
+        pace.id = "fake-paced"
+        pace.cycle?.start = Self.date - Self.day
+        var greater = Self.project(used: 0.7)
+        greater.id = "fake-greater"
+        greater.cycle?.start = nil
+        XCTAssertEqual(NeonQuota.meter(.transfer, of: pace, now: Self.date)?.level, .pace)
+        let (project, meter) = try XCTUnwrap(NeonQuota.worst([expired, pace, greater], now: Self.date))
+        XCTAssertEqual(project.id, greater.id)
+        XCTAssertEqual(meter.leftPercent, 30)
+    }
+
+    @MainActor
+    func testSignedOutGitHubAndLastTabAvailability() {
+        XCTAssertFalse(ProjectsService.hasActivitySource(github: .signedOut, connections: [:]))
+        XCTAssertFalse(ProjectsService.hasActivitySource(github: .signedOut, connections: [.sentry: .failed(.offline)]))
+        XCTAssertTrue(ProjectsService.hasActivitySource(github: .signedOut, connections: [.sentry: .connected]))
+        XCTAssertTrue(ProjectsService.hasActivitySource(github: .connected("fake-user"), connections: [:]))
+    }
+
+    @MainActor
+    func testCorrectedEarlierCycleIsRecordedAndDeliveryUsesLatestValues() async throws {
+        try await withPreferences { config, defaults in
+            func outcome(_ used: Double, end: Date) -> NeonQuotaReader.Outcome {
+                var project = Self.project(used: used)
+                project.cycle?.end = end
+                return .success(Self.snapshot([project]), tool: Self.tool)
+            }
+            let original = Self.date + 25 * Self.day
+            let corrected = original - 2 * Self.day
+            let gate = ReadGate([outcome(0.93, end: original), outcome(0.76, end: corrected),
+                                 outcome(0.89, end: corrected), outcome(0.89, end: corrected)])
+            let store = NeonQuotaStore(config: config, defaults: defaults, now: { Self.date },
+                                       read: { _, _ in await gate.read() })
+            defer { store.stop() }
+            var offer: NeonQuota.Alert?
+            var allowed: (@MainActor () -> Bool)?
+            var confirm: (@MainActor (Bool) -> Void)?
+            var offers = 0
+            store.deliver = { alert, check, done in
+                offers += 1
+                offer = alert
+                allowed = check
+                confirm = done
+            }
+            store.start()
+            store.connect()
+            try await waitUntil("Baseline did not finish") { !store.connecting }
+            store.refresh()
+            try await waitUntil("Corrected cycle was not offered") { offers == 1 && !store.refreshing }
+            store.refresh()
+            try await waitUntil("Newer data did not arrive") { !store.refreshing && store.bar?.leftPercent == 11 }
+            XCTAssertEqual(allowed?(), true)
+            let latest = store.currentAlert(for: try XCTUnwrap(offer))
+            XCTAssertEqual(latest?.leftPercent, 11)
+            let message = try XCTUnwrap(latest.flatMap { NeonQuotaNotifier.message(for: $0) })
+            XCTAssertTrue(message.title.contains("11%"))
+            confirm?(true)
+            store.refresh()
+            try await waitUntil("Confirmation read did not finish") {
+                let calls = await gate.calls
+                return calls == 4 && !store.refreshing
+            }
+            XCTAssertEqual(offers, 1)
         }
     }
 }
