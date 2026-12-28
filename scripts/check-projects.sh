@@ -5,8 +5,12 @@ cd "$(dirname "$0")/.."
 core=(Sources/Cala/ProjectsCore.swift Sources/Cala/ProjectsTokenCore.swift Sources/Cala/VercelCore.swift Sources/Cala/VercelBilling.swift
       Sources/Cala/ProjectIconCore.swift Sources/Cala/NeonQuotaCore.swift)
 for file in "${core[@]}"; do
-    if /usr/bin/grep -E '^[[:space:]]*import ' "$file" | /usr/bin/grep -qv '^import Foundation$'; then
-        print -u2 "FAIL $file must only import Foundation"
+    allowed='^import Foundation$'
+    if [[ $file == Sources/Cala/NeonQuotaCore.swift ]]; then
+        allowed='^import (Foundation|CryptoKit)$'
+    fi
+    if /usr/bin/grep -E '^[[:space:]]*import ' "$file" | /usr/bin/grep -qEv "$allowed"; then
+        print -u2 "FAIL $file imports an unexpected framework"
         exit 1
     fi
 done

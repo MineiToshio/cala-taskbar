@@ -39,11 +39,33 @@ enum NeonQuotaReader {
 
     /// Deep lookup also refreshes PATH when the shallow result cannot start its Node interpreter.
     static func locate(home: String, deep: Bool, runner: ToolRunning = ToolProcess.live) -> Tool? {
-        let developerTools = WorktreeGit.available
-        let environment = deep ? LoginEnvironment.load(home: home, runner: runner,
-                                                       developerToolsInstalled: developerTools) : emptyEnvironment
+        locate(home: home, deep: deep, runner: runner, developerTools: WorktreeGit.available,
+               inherited: ProcessInfo.processInfo.environment)
+    }
+
+    static func locate(home: String, deep: Bool, runner: ToolRunning, developerTools: Bool,
+                       inherited: [String: String], shellName: (() -> String?)? = nil) -> Tool? {
+        var environment = emptyEnvironment
+        if deep {
+            let filtered = inherited.filter { $0.key == "PATH" || ["USER", "LOGNAME", "TMPDIR"].contains($0.key) }
+            if let shellName {
+                environment = LoginEnvironment.load(home: home, runner: runner, developerToolsInstalled: developerTools,
+                                                    inherited: filtered, shellName: shellName, usesCache: false)
+            } else {
+                environment = LoginEnvironment.load(home: home, runner: runner, developerToolsInstalled: developerTools,
+                                                    inherited: filtered, usesCache: false)
+            }
+        }
         let locator = ToolLocator(environment: environment, home: home, developerToolsInstalled: developerTools)
         return resolveTool(loginPath: environment.path, executable: locator.executable)
+    }
+
+    static func executable(_ tool: Tool) -> Bool {
+        guard tool.path.hasPrefix("/"),
+              let attributes = try? FileManager.default.attributesOfItem(
+                atPath: URL(fileURLWithPath: tool.path).resolvingSymlinksInPath().path),
+              attributes[.type] as? FileAttributeType == .typeRegular else { return false }
+        return FileManager.default.isExecutableFile(atPath: tool.path)
     }
 
     /// Settings only reports files it can see. The real reader checks launchability before using them.
@@ -73,7 +95,7 @@ enum NeonQuotaReader {
     static func read(cached: Tool?, previous: NeonQuota.Snapshot?, home: String,
                      inherited: [String: String], runner: ToolRunning,
                      locate: (_ deep: Bool) -> Tool?, now: () -> Date, isCancelled: () -> Bool,
-                     uptime: () -> TimeInterval) -> Outcome {
+                     uptime: () -> TimeInterval, isExecutable: (Tool) -> Bool = executable) -> Outcome {
         let deadline = uptime() + 240
 
         func checkCancellation() throws {
@@ -82,7 +104,7 @@ enum NeonQuotaReader {
 
         do {
             try checkCancellation()
-            let shallow = cached ?? locate(false)
+            let shallow = cached.flatMap { isExecutable($0) ? $0 : nil } ?? locate(false)
             guard var tool = shallow ?? locate(true) else {
                 try checkCancellation()
                 return .failure(.toolMissing)
@@ -124,6 +146,7 @@ enum NeonQuotaReader {
             let orgs = try NeonQuota.organizations(orgData)
             let previousByOrg = Dictionary(grouping: previous?.projects ?? [], by: \.orgID)
             var projects: [NeonQuota.Project] = []
+            var pending: [(index: Int, entry: NeonQuota.ListedProject, org: NeonQuota.Organization)] = []
             var unreadOrgs = 0
             var unreadProjects = 0
             var firstFailure: NeonProblem?
@@ -154,19 +177,30 @@ enum NeonQuotaReader {
                 if listed.isEmpty { readAny = true }
                 let previousByID = Dictionary(previousProjects.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
                 for entry in listed {
-                    do {
-                        let data = try execute(.project(id: entry.id))
-                        projects.append(try NeonQuota.project(data, listed: entry, org: org, readAt: now()))
-                        readAny = true
-                    } catch {
-                        try notePartial(error)
-                        unreadProjects += 1
-                        projects.append(previousByID[entry.id] ?? NeonQuota.Project(
-                            id: entry.id, name: entry.name, orgID: org.id, orgName: org.name,
-                            plan: NeonQuota.plan(project: nil, organization: org.plan),
-                            transferBytes: nil, computeSeconds: nil, cycle: nil, readAt: nil
-                        ))
-                    }
+                    let plan = NeonQuota.plan(project: nil, organization: org.plan)
+                    var fallback = previousByID[entry.id] ?? NeonQuota.Project(
+                        id: entry.id, name: entry.name, orgID: org.id, orgName: org.name, plan: plan,
+                        transferBytes: nil, computeSeconds: nil, cycle: nil, readAt: nil
+                    )
+                    fallback.plan = plan
+                    pending.append((projects.count, entry, org))
+                    projects.append(fallback)
+                }
+            }
+            // Share the time budget across organizations, keeping list order for equal ages.
+            pending.sort {
+                let lhs = projects[$0.index].readAt ?? .distantPast
+                let rhs = projects[$1.index].readAt ?? .distantPast
+                return lhs == rhs ? $0.index < $1.index : lhs < rhs
+            }
+            for (index, entry, org) in pending {
+                do {
+                    let data = try execute(.project(id: entry.id))
+                    projects[index] = try NeonQuota.project(data, listed: entry, org: org, readAt: now())
+                    readAny = true
+                } catch {
+                    try notePartial(error)
+                    unreadProjects += 1
                 }
             }
             try checkCancellation()
