@@ -179,8 +179,8 @@ SWIFT
 files=(${(f)"$(/usr/bin/find Sources/Cala -type f -name '*.swift' | /usr/bin/grep -Ev '^Sources/Cala/(main|AppPaths|Flyout|ProjectsService|ProjectsViews)\.swift$')"})
 if [[ "$mode" == after ]]; then
     # Fixture copies cannot run the Neon CLI or even look up an installation.
-    /usr/bin/sed -i '' 's@let neon = NeonQuotaStore()@let neon = NeonQuotaStore(config: .shared, defaults: .standard, now: Date.init, read: { _, _ in preconditionFailure("Unexpected Neon read") }, locateOnDisk: { preconditionFailure("Unexpected Neon tool lookup") })@' "$work/ProjectsService.swift"
-    if ! /usr/bin/grep -q 'Unexpected Neon read' "$work/ProjectsService.swift"; then
+    /usr/bin/sed -i '' 's/^    let neon = NeonQuotaStore()$/    let neon = NeonQuotaStore.fixture()/' "$work/ProjectsService.swift"
+    if ! /usr/bin/grep -q '^    let neon = NeonQuotaStore.fixture()$' "$work/ProjectsService.swift"; then
         print -u2 'The Neon guard no longer matches ProjectsService.swift'
         exit 1
     fi
@@ -188,6 +188,14 @@ if [[ "$mode" == after ]]; then
     cat >> "$work/NeonQuotaStore.swift" <<'SWIFT'
 
 extension NeonQuotaStore {
+    static func fixture() -> NeonQuotaStore {
+        // The staged AppPaths points ConfigStore at the same isolated preferences used by Settings.
+        NeonQuotaStore(config: ConfigStore.shared, defaults: .standard, now: Date.init,
+                       read: { _, _ in preconditionFailure("Unexpected Neon read") },
+                       locateOnDisk: { preconditionFailure("Unexpected Neon tool lookup") },
+                       isExecutable: { _ in preconditionFailure("Unexpected Neon executable check") })
+    }
+
     func publishFixture(_ snapshot: NeonQuota.Snapshot?, now: Date, connected: Bool = true,
                         problem: NeonProblem? = nil, toolName: String? = "neonctl",
                         connecting: Bool = false, refreshing: Bool = false) {

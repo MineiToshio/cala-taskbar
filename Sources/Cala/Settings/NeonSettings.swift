@@ -27,6 +27,7 @@ struct NeonSettingsCard: View {
     let connect: () -> Void
     let disconnect: () -> Void
     let check: () -> Void
+    @Environment(\.colorScheme) private var scheme
     @State private var copied: String?
 
     static var notifyTitle: String {
@@ -44,7 +45,7 @@ struct NeonSettingsCard: View {
                 if status != .connecting { statusLine }
                 if let issue = status.issue {
                     Label(NeonText.problem(issue), systemImage: "exclamationmark.triangle")
-                        .foregroundStyle(StatusColor.color(.attention))
+                        .foregroundStyle(NeonText.color(.warning, muted: false, dark: scheme == .dark))
                         .fixedSize(horizontal: false, vertical: true)
                 }
                 if status.isConnected {
@@ -60,12 +61,16 @@ struct NeonSettingsCard: View {
                     installStep
                     signInStep
                     Text(tx("3. Come back here and connect.", "3. Vuelve aquí y conecta."))
-                    HStack(spacing: 7) {
-                        Button(status == .connecting ? tx("Connecting…", "Conectando…") : tx("Connect", "Conectar"), action: connect)
+                    if status == .connecting {
+                        HStack(spacing: 7) {
+                            ProgressView().controlSize(.mini).accessibilityHidden(true)
+                            Text(tx("Connecting…", "Conectando…"))
+                        }
+                        .frame(minHeight: 24)
+                    } else {
+                        Button(tx("Connect", "Conectar"), action: connect)
                             .buttonStyle(.borderedProminent)
                             .settingsPointer()
-                            .disabled(status == .connecting)
-                        if status == .connecting { ProgressView().controlSize(.mini).accessibilityHidden(true) }
                     }
                 }
                 if projectsHidden {
