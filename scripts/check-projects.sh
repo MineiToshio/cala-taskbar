@@ -3,7 +3,7 @@ set -eu
 cd "$(dirname "$0")/.."
 
 core=(Sources/Cala/ProjectsCore.swift Sources/Cala/ProjectsTokenCore.swift Sources/Cala/VercelCore.swift Sources/Cala/VercelBilling.swift
-      Sources/Cala/ProjectIconCore.swift)
+      Sources/Cala/ProjectIconCore.swift Sources/Cala/NeonQuotaCore.swift)
 for file in "${core[@]}"; do
     if /usr/bin/grep -E '^[[:space:]]*import ' "$file" | /usr/bin/grep -qv '^import Foundation$'; then
         print -u2 "FAIL $file must only import Foundation"
@@ -19,6 +19,18 @@ for file in Sources/Cala/ProjectIconCore.swift Sources/Cala/ProjectIconStore.swi
         exit 1
     fi
 done
+
+for file in Sources/Cala/NeonQuota{Core,Reader,Store}.swift; do
+    [[ -f $file ]] || { print -u2 "FAIL $file is missing"; exit 1; }
+    if /usr/bin/grep -nE 'credentials\.json|ProjectsTokenStore|SecItem|Process\(|NSWorkspace' "$file"; then
+        print -u2 "FAIL $file must not access credentials, launch processes directly or use NSWorkspace"
+        exit 1
+    fi
+done
+if /usr/bin/grep -nE '"(create|update|delete|recover|login|auth|api|psql)"' Sources/Cala/NeonQuotaReader.swift; then
+    print -u2 'FAIL NeonQuotaReader.swift must use only the permitted read commands'
+    exit 1
+fi
 
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT

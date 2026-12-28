@@ -20,6 +20,12 @@ enum ProjectsSource: String, CaseIterable, Identifiable {
 final class ProjectsService: ObservableObject {
     static let shared = ProjectsService()
     let vercelTab = VercelTabStore()
+    let neon = NeonQuotaStore()
+    private var neonChanges: AnyCancellable?
+
+    private init() {
+        neonChanges = neon.objectWillChange.sink { [weak self] _ in self?.objectWillChange.send() }
+    }
 
     private struct Display {
         var status: ProjectsGitHubStatus = .checking
@@ -54,7 +60,9 @@ final class ProjectsService: ObservableObject {
     private var githubAlertPending = false
     private var pendingDeployAlerts: [ProjectFailure] = []
 
-    var available: Bool {
+    var available: Bool { hasActivitySource || neon.connected }
+
+    var hasActivitySource: Bool {
         (githubStatus != .missing && githubStatus != .checking) || connections.values.contains(where: \.canDisconnect)
     }
 
@@ -107,6 +115,7 @@ final class ProjectsService: ObservableObject {
     func start(store: ConfigStore) {
         guard self.store == nil else { return }
         self.store = store
+        neon.start()
         ProjectIconStore.shared.start()
         runID = UUID()
         display = Display()
@@ -120,6 +129,7 @@ final class ProjectsService: ObservableObject {
     }
 
     func stop() {
+        neon.stop()
         ProjectIconStore.shared.stop()
         vercelTab.reset(hasToken: false)
         display = Display()
@@ -154,6 +164,7 @@ final class ProjectsService: ObservableObject {
     }
 
     func panelOpened() {
+        neon.panelOpened()
         if Date().timeIntervalSince(lastAttempt) >= 20 { refresh() }
     }
 

@@ -94,6 +94,8 @@ struct Config: Codable, Equatable {
     var moreColumns = 6
     var preferredCodeEditor = ""
     var projectsNotify = true
+    var neonConnected = false
+    var neonNotify = true
     var projectsPinned: [String: [String]] = [:]
     var projectsSnoozed: [String: [String: Date]] = [:]
     var diskEnabled = true
@@ -139,6 +141,7 @@ struct Config: Codable, Equatable {
         case usageEnabled, usageClaudeEnabled, usageCodexEnabled, usageClaudeConfigDir, usageCodexHome, usageClaudeStatusLine
         case usageAlertsEnabled, usageAlertThreshold
         case mailLoadsRemoteImages, preferredCodeEditor, projectsNotify, projectsPinned, projectsSnoozed
+        case neonConnected, neonNotify
         case modulesChosen, barEnabled, trayEnabled, zonesEnabled, zonesActivation, zonesGap, zonesEditorGrid, zonesLayoutStrip, zonesStatusItem
     }
 }
@@ -219,6 +222,8 @@ extension Config {
         trayOrder = field([String].self, .trayOrder) ?? trayOrder
         preferredCodeEditor = field(String.self, .preferredCodeEditor) ?? preferredCodeEditor
         projectsNotify = field(Bool.self, .projectsNotify) ?? projectsNotify
+        neonConnected = field(Bool.self, .neonConnected) ?? neonConnected
+        neonNotify = field(Bool.self, .neonNotify) ?? neonNotify
         projectsPinned = field([String: [String]].self, .projectsPinned) ?? projectsPinned
         projectsSnoozed = field([String: [String: Date]].self, .projectsSnoozed) ?? projectsSnoozed
         moreColumns = field(Int.self, .moreColumns) ?? moreColumns
