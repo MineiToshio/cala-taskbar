@@ -64,12 +64,23 @@ report_faq = {'reportsQ', 'reportsA'}
 tour_copy = {'tour.count', 'tour.finish', 'tour.finderTitle', 'tour.switchTitle', 'tour.zonesTitle', 'tour.widgetsTitle'}
 tour_controls = {'v10.back', 'demo.next', 'demo.pause', 'v10.endTour', 'v10.yourTurn', 'v10.startAgain', 'v10.allFeatures'}
 # Edits after approval: the stable Cala.dmg download and later app changes.
-app_sync_edits = {'dmgStep1', 'uninstallA', 'v9.widget.user.needs', 'locationPurpose', 'lower.usageTech', 'projectsNetwork', 'native.reviewSpace', 'native.diskAvailable'}
+app_sync_edits = {
+    'dmgStep1', 'uninstallA', 'v9.widget.user.needs', 'locationPurpose', 'lower.usageTech',
+    'projectsNetwork', 'native.reviewSpace', 'native.diskAvailable',
+    'v12.permNotifications',
+}
 music_copy = {
     'v9.widget.music.name', 'v9.widget.music.benefit', 'v9.widget.music.needs',
     'native.musicService', 'native.musicSignIn',
 }
 storage_copy = {'native.purgeableNote'}
+neon_markup = ('v9.widget.neon.name', 'neonPrivacy')
+neon_copy = set(neon_markup) | {'v9.widget.neon.benefit', 'v9.widget.neon.needs'} | {
+    'native.neon' + suffix for suffix in (
+        '', 'Transfer', 'Compute', 'Left', 'TransferUsage', 'ComputeUsage',
+        'LastRead', 'Reset', 'Limits', 'OpenProject', 'Settings', 'Refreshed',
+    )
+}
 weather_faq = ('weatherQ', 'weatherA', 'weatherDemoLink')
 weather_copy = set(weather_faq) | {
     'v9.widget.weather.name', 'v9.widget.weather.benefit', 'v9.widget.weather.needs',
@@ -93,7 +104,7 @@ claim_prefixes = ('v10.', 'v11.', 'v12.')
 same = {'v11.demoTag', 'v11.keyTab', 'v12.content.files.dmg'}
 for key in en:
     assert isinstance(en[key], str) and isinstance(es[key], str), key
-    if key in legal | report_edits | report_faq | app_sync_edits | tour_copy | weather_copy | music_copy | storage_copy:
+    if key in legal | report_edits | report_faq | app_sync_edits | tour_copy | weather_copy | music_copy | storage_copy | neon_copy:
         assert en[key].strip() and es[key].strip(), f'Empty production string: {key}'
     assert sorted(re.findall(r'\{\w+\}', en[key])) == sorted(re.findall(r'\{\w+\}', es[key])), key
     if key == 'tour.count':
@@ -114,11 +125,12 @@ for lang, phrases in disclosures.items():
     missing = [phrase for phrase in phrases if phrase not in policy]
     assert not missing, f'{lang} privacy policy: {missing}'
     assert phrases[0] in values[lang]['lower.usageTech'], f'{lang}: renewal request undisclosed'
+    assert f'- **Neon.** {values[lang]["neonPrivacy"]}' in policy, f'{lang}: Neon disclosure'
 
 approved_markup = RenderedCopy((design / 'index.html').read_text())
 for lang, dictionary in values.items():
     approved = load((design / 'i18n' / f'{lang}.json').read_text()) | changed[lang]
-    expected_keys = approved.keys() | legal | report_faq | tour_copy | weather_copy | music_copy | storage_copy
+    expected_keys = approved.keys() | legal | report_faq | tour_copy | weather_copy | music_copy | storage_copy | neon_copy
     assert dictionary.keys() == expected_keys, f'{lang}: {sorted(dictionary.keys() ^ expected_keys)}'
     differences = [key for key, value in approved.items() if dictionary[key] != value and key not in report_edits | app_sync_edits]
     assert not differences, (lang, differences)
@@ -127,7 +139,7 @@ for lang, dictionary in values.items():
     assert page.locale == lang, page.locale
     for kind in ('copy', 'labels'):
         actual = [(key, value) for key, value in getattr(page, kind)
-                  if key not in legal | report_faq | tour_controls | set(weather_faq)]
+                  if key not in legal | report_faq | tour_controls | set(weather_faq) | set(neon_markup)]
         expected = [(key, dictionary[key]) for key, _ in getattr(approved_markup, kind) if key not in tour_controls]
         assert actual == expected, (
             lang, kind, 'counts', len(actual), len(expected),
@@ -141,6 +153,9 @@ for lang, dictionary in values.items():
     ]
     assert [(key, value) for key, value in page.copy if key in weather_faq] == [
         (key, dictionary[key]) for key in weather_faq
+    ]
+    assert [(key, value) for key, value in page.copy if key in neon_markup] == [
+        (key, dictionary[key]) for key in neon_markup
     ]
     assert [(key, value) for key, value in page.copy if key in tour_controls] == [('v10.back', dictionary['v10.back'])]
     assert [(key, value) for key, value in page.labels if key in tour_controls] == [('v10.endTour', dictionary['v10.endTour'])]

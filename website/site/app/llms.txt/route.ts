@@ -11,6 +11,8 @@ Cala’s optional Weather tray widget shows current conditions, a six-hour forec
 
 The Music widget plays YouTube Music inside Cala. Browse your library, search for songs, and manage playback and the queue from the taskbar. Sign in once in Cala. Your session stays on your Mac.
 
+The Neon widget shows remaining Free plan transfer and compute by project. To show it in the bar, sign in to Neon CLI (neonctl) and connect Neon in Cala’s Settings → Integrations.
+
 - English: ${origin}${homePaths.en}
 - Español: ${origin}${homePaths.es}
 - Privacy Policy: ${origin}${legalPaths.privacy.en}

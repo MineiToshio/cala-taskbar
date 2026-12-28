@@ -5,8 +5,15 @@ const copy=require('../src/i18n/'+new URL(url).pathname.split('/')[1]+'.json');
 const removed=['[data-move-downloads]','#move-disk-more','#feature-tray'];
 // Wait for the hash's smooth scroll to finish before clicking (a moving page sends clicks to the wrong tile).
 const settle=p=>p.waitForFunction(()=>{const y=scrollY;const same=window.__y===y;window.__y=y;return same&&Math.abs(document.querySelector('#widgets').getBoundingClientRect().top)<160;},null,{polling:150,timeout:5000});
-run(async()=>{const b=await launch(engine);try{
-  const p=await b.newPage({locale:'en-US',viewport:{width:1440,height:900},hasTouch:true});const errors=watch(p);
+run(async()=>{let browser;
+// Each group needs a fresh context. Chromium's single-process mode needs a fresh browser for it.
+const newPage=async options=>{
+  await browser?.close();
+  browser=await launch(engine);
+  return browser.newPage(options);
+};
+try{
+  const p=await newPage({locale:'en-US',viewport:{width:1440,height:900},hasTouch:true});const errors=watch(p);
   // Sample readings only tick while the catalog and page are visible.
   await p.clock.install();
   await gotoHome(p,url);
@@ -35,7 +42,7 @@ run(async()=>{const b=await launch(engine);try{
   await p.evaluate(()=>{window.tileWrites=0;});
   await p.clock.runFor(6100);
   assert.equal(await p.evaluate(()=>window.tileWrites),0,'filtered sample stays still');
-  // Desktop stays compact; phones lay the squares out in four columns and expose every filter.
+  // Desktop stays compact; phones lay the squares out in three columns and expose every filter.
   const height=()=>p.evaluate(()=>{const g=document.querySelector('#widget-grid'),cols=getComputedStyle(g).gridTemplateColumns.split(' ').length,
       cells=g.children.length,rows=new Set([...g.children].map(t=>Math.round(t.getBoundingClientRect().top))).size,f=document.querySelector('.widget-filter');
     return {h:document.getElementById('widgets').offsetHeight,cols,rows,needed:Math.ceil(cells/cols),filterRows:new Set([...f.children].map(b=>Math.round(b.getBoundingClientRect().top))).size,
@@ -45,9 +52,10 @@ run(async()=>{const b=await launch(engine);try{
     await p.setViewportSize({width:w,height:h});await p.goto('about:blank');await gotoHome(p,url+'#widgets');await settle(p);
     for(const selector of removed)assert.equal(await p.locator(selector).count(),0,selector+' still in the page');
     const r=await height();
-    if(w===1440)assert.ok(r.h<=640,`${w}: section ${r.h} > 640`);
+    // The whole section fits under the 65 px header.
+    if(w===1440)assert.ok(r.h<=h-65,`${w}: section ${r.h} > ${h-65}`);
     else {
-      assert.equal(r.cols,4,'mobile widget columns');
+      assert.equal(r.cols,3,'mobile widget columns');
       assert.deepEqual(r.overflowing,[],'mobile cards and filters fit');
     }
     assert.equal(r.rows,r.needed,`${w}: grid rows ${r.rows} for ${r.needed} rows of cells (holes)`);
@@ -58,15 +66,15 @@ run(async()=>{const b=await launch(engine);try{
     console.log(engine,w,'sección Widgets',Math.round(r.h),'px ·',r.cols,'columnas');
   }
   await p.setViewportSize({width:1440,height:900});await p.goto('about:blank');await gotoHome(p,url+'#widgets');await settle(p);
-  // Grid: 20 tiles, every one shows a face and a name.
+  // Grid: 21 tiles, every one shows a face and a name.
   const grid=await p.evaluate(()=>{const tiles=[...document.querySelectorAll('#widget-grid .widget-tile')];
     return {n:tiles.length,cols:getComputedStyle(document.querySelector('#widget-grid')).gridTemplateColumns.split(' ').length,complete:tiles.every(t=>t.querySelector('.tile-face').children.length&&t.querySelector('.tile-name').textContent.trim())};});
-  assert.equal(grid.n,20);assert.ok(grid.complete);
-  // Filter: Development shows 4; All restores 20; arrows move the selection.
+  assert.equal(grid.n,21);assert.ok(grid.complete);
+  // Filter: Development shows 5; All restores 21; arrows move the selection.
   const visible=()=>p.evaluate(()=>[...document.querySelectorAll('#widget-grid .widget-tile')].filter(t=>!t.hidden).length);
-  await p.locator('.widget-filter [data-filter=dev]').click();assert.equal(await visible(),4);
+  await p.locator('.widget-filter [data-filter=dev]').click();assert.equal(await visible(),5);
   await p.keyboard.press('ArrowRight');assert.equal(await p.locator('.widget-filter [aria-selected=true]').getAttribute('data-filter'),'mac');
-  await p.keyboard.press('Home');assert.equal(await visible(),20);
+  await p.keyboard.press('Home');assert.equal(await visible(),21);
   // Every tile opens its sheet with the right panel; Esc closes and focus returns to the tile.
   const ids=await p.evaluate(()=>[...document.querySelectorAll('#widget-grid .widget-tile')].map(t=>t.dataset.widget));
   for(const [i,id] of ids.entries()){
@@ -79,6 +87,25 @@ run(async()=>{const b=await launch(engine);try{
     assert.deepEqual([s.panel,s.visible,s.inside,s.wide],[id,true,true,false],id+' sheet panel');
     if(s.panel!==null&&s.panel!==''){assert.ok(s.panel===id||s.panel==='more',id+' panel '+s.panel);assert.ok(s.visible);}
     assert.equal(s.title,'sheet-title');
+    if(id==='neon'){
+      const summary=copy['native.neonLeft'].replace('{percent}','22');
+      assert.equal(await tile.locator('.face-reading').textContent(),summary);
+      assert.equal(await tile.getAttribute('aria-description'),summary);
+      assert.equal(await p.locator('.sheet-benefit').textContent(),copy['v9.widget.neon.benefit']);
+      assert.ok((await p.locator('.sheet-needs').textContent()).includes(copy['v9.widget.neon.needs']));
+      const neon=p.locator('#widget-display [data-panel=neon]');
+      assert.deepEqual(await neon.locator('h4').allTextContents(),['sample-shop','sample-blog']);
+      assert.match(await neon.locator('.neon-meter small').first().textContent(),new URL(url).pathname.startsWith('/es/')?/1,1 GB/:/1\.1 GB/);
+      assert.equal(await neon.locator('.neon-meter strong').first().textContent(),summary);
+      assert.equal(await neon.locator('.neon-footer').textContent(),copy['native.neonLimits']);
+      const refresh=neon.getByRole('button',{name:copy['native.refresh'],exact:true});
+      await p.clock.setFixedTime(new Date(2026,11,28,10,45));
+      const lastRead=await neon.locator('.neon-head small').textContent();
+      await refresh.press('Enter');
+      assert.notEqual(await neon.locator('.neon-head small').textContent(),lastRead);
+      assert.equal(await p.locator('#replica-announcement').textContent(),copy['native.neonRefreshed']);
+      assert.equal(await refresh.evaluate(el=>el===document.activeElement),true,'refresh keeps keyboard focus');
+    }
     if(id==='music'){
       assert.equal(await tile.locator('.tile-name').textContent(),copy['v9.widget.music.name']);
       assert.equal(await p.locator('#sheet-title').textContent(),copy['v9.widget.music.name']);
@@ -119,6 +146,14 @@ run(async()=>{const b=await launch(engine);try{
     assert.ok(look.face>=4.5,id+' face contrast '+look.face.toFixed(1));
     await p.keyboard.press('Escape');await p.waitForFunction(()=>!document.querySelector('#widget-sheet').open);
   }
+  // The connected example is accessible from More without crowding the hero bar.
+  const hero=p.locator('[data-scene=hero]');
+  assert.equal(await hero.locator('.native-bar [data-face=neon]').count(),0);
+  const more=hero.locator('.native-bar [data-face=more]');
+  await more.click();
+  await hero.locator('.more-grid [data-face=neon]').click();
+  assert.ok(await hero.locator('.flyout[data-panel=neon] .neon-footer').isVisible());
+  await p.keyboard.press('Escape');
   // The System panel inside the sheet is interactive: its segmented control changes the list.
   await p.locator('#widget-grid [data-widget=system]').click();
   const before=await p.evaluate(()=>displays.widgets.flyout.querySelector('.system-list-head ~ *')?.textContent||displays.widgets.flyout.textContent);
@@ -261,6 +296,7 @@ run(async()=>{const b=await launch(engine);try{
   // Tray settings sheet: Disk → In More removes it from the mini bar; Reset → confirm brings it back.
   await p.locator('#tray-sheet-open').click();await p.waitForFunction(()=>document.querySelector('#tray-sheet').open);
   assert.equal(await p.locator('#tray-settings [data-slot-group=hidden] [data-slot-row=weather]').count(),1);
+  assert.ok(await p.locator('#tray-settings [data-slot-group=more] [data-slot-detail=neon]').isVisible());
   const diskInBar=()=>p.evaluate(()=>Boolean(displays.placement.nativeBar.querySelector('.bar-trailing > [data-face=disk]')));
   const moveDisk=async to=>{await p.locator('#tray-settings [data-slot-row=disk]').click({button:'right'});await p.locator(`#tray-settings .settings-menu [data-slot-to=${to}]`).click();};
   // The page's sample keeps Disk in More: bring it to the bar first, then send it back with the row menu.
@@ -275,19 +311,20 @@ run(async()=>{const b=await launch(engine);try{
   assert.equal(await diskInBar(),true,'Disk back after reset');
   assert.equal(await p.locator('#tray-settings [data-slot-group=hidden] [data-slot-row=weather]').count(),1);
   await p.keyboard.press('Escape');
-  // Restoring a saved layout from before Weather and Music preserves custom settings and adds both to Hidden.
+  // Restoring a saved layout from before Weather, Music and Neon preserves custom settings and adds them to Hidden.
   await p.evaluate(()=>{
     const saved=JSON.parse(localStorage.getItem('cala-website-tray'));
     saved.hidden=saved.hidden.filter(id=>!['weather','music'].includes(id));
+    saved.bar=saved.bar.filter(id=>id!=='neon');
     saved.columns=8;
     localStorage.setItem('cala-website-tray',JSON.stringify(saved));
   });
   // #feature-tray lands on #widgets.
   await p.goto('about:blank');await gotoHome(p,url+'#feature-tray');await p.waitForTimeout(1500);
   assert.ok(await p.evaluate(()=>Math.abs(document.querySelector('#widgets').getBoundingClientRect().top)<80&&location.hash==='#widgets'),'alias');
-  assert.deepEqual(await p.evaluate(()=>[trayPlacement.columns,trayPlacement.hidden]),[8,['weather','music']]);
+  assert.deepEqual(await p.evaluate(()=>[trayPlacement.columns,trayPlacement.hidden]),[8,['weather','music','neon']]);
   // Every tile is the same square at any width and filter, with its symbol, reading and name whole, readable and level with its neighbours.
-  const squares=await b.newPage({locale:'en-US',viewport:{width:1440,height:900},reducedMotion:'reduce'});const squareErrors=watch(squares);
+  const squares=await newPage({locale:'en-US',viewport:{width:1440,height:900},reducedMotion:'reduce'});const squareErrors=watch(squares);
   await squares.clock.setFixedTime(new Date(2026,8,30,12,58));
   await gotoHome(squares,url);
   assert.match(await squares.locator('#widget-grid [data-widget=calendar] .face-reading').textContent(),/^12:58/);
@@ -328,12 +365,12 @@ run(async()=>{const b=await launch(engine);try{
     tiles.forEach((tile,i)=>{if(Math.abs(boxes[i].left-boxes[i%columns].left)>1||Math.abs(boxes[i].top-boxes[i-i%columns].top)>1)faults.push(tile.dataset.widget+' is out of its row or column');});
     if(Math.abs(boxes[0].left-edges.left)>1)faults.push('the first tile is not at the left edge');
     if(document.documentElement.scrollWidth>innerWidth)faults.push('the page scrolls sideways');
-    return {count:tiles.length,columns,side:boxes[0].width,full:tiles.length%columns===0&&Math.abs(boxes.at(-1).right-edges.right)<=1,faults};
+    return {count:tiles.length,columns,width:edges.width,side:boxes[0].width,full:tiles.length%columns===0&&Math.abs(boxes.at(-1).right-edges.right)<=1,faults};
   });
-  for(const width of [320,375,390,430,768,1024,1280,1440,1920]){
+  for(const width of [320,375,390,430,630,664,768,1024,1280,1440,1920]){
     await squares.setViewportSize({width,height:900});
     let side;
-    for(const [filter,count] of [['all',20],['day',5],['dev',4],['mac',5],['quick',6]]){
+    for(const [filter,count] of [['all',21],['day',5],['dev',5],['mac',5],['quick',6]]){
       await squares.locator(`.widget-filter [data-filter=${filter}]`).click();
       const m=await measure();
       side??=m.side;
@@ -341,16 +378,16 @@ run(async()=>{const b=await launch(engine);try{
       assert.equal(m.count,count,`${width} ${filter}: tiles`);
       assert.ok(Math.abs(m.side-side)<=1,`${width} ${filter}: ${m.side} px instead of ${side}`);
       if(filter==='all'){
+        assert.equal(m.columns,m.width<600?3:7,`${width}: responsive column count`);
         assert.ok(m.full,`${width}: the last row is short`);
         console.log(engine,width,m.columns+' × '+count/m.columns,'cuadros de',m.side.toFixed(1),'px');
       }
     }
   }
   assert.deepEqual(squareErrors,[]);
-  await squares.close();
   // Phone sheet: Start, the widget and the clock share the bar, so Join only appears with Calendar.
   // Worst case is a wide clock: "12:58 p. m." on /es/.
-  const phone=await b.newPage({locale:'en-US',viewport:{width:320,height:800},reducedMotion:'reduce'});const phoneErrors=watch(phone);
+  const phone=await newPage({locale:'en-US',viewport:{width:320,height:800},reducedMotion:'reduce'});const phoneErrors=watch(phone);
   await phone.clock.setFixedTime(new Date(2026,8,30,12,58));
   await gotoHome(phone,url);
   const sheetBar=()=>phone.evaluate(meeting=>{
@@ -374,7 +411,7 @@ run(async()=>{const b=await launch(engine);try{
       if(state.outside.length||!state.whole||state.join!==(state.id==='calendar'))crowded.push({width,...state});
       await phone.locator('#sheet-next').click();
     }
-    assert.equal(shown.size,20,width+': every widget measured');
+    assert.equal(shown.size,21,width+': every widget measured');
     await phone.keyboard.press('Escape');await phone.waitForFunction(()=>!document.querySelector('#widget-sheet').open);
   }
   assert.deepEqual(crowded,[],'phone sheet bar: clock, desktop edge and the whole meeting title fit');
@@ -385,16 +422,27 @@ run(async()=>{const b=await launch(engine);try{
     await phone.waitForFunction(join=>Boolean(displays.widgets.nativeBar.querySelector('.join-pill'))===join,join,{timeout:2000})
       .catch(()=>assert.fail(width+' px Weather sheet: Join should be '+(join?'shown':'hidden')));
   }
+  await phone.keyboard.press('Escape');
+  await phone.setViewportSize({width:320,height:568});
+  await phone.locator('#widget-grid [data-widget=neon]').click();
+  const neonOnPhone=phone.locator('#widget-display [data-panel=neon]');
+  const scrollable=neonOnPhone.locator('.neon-projects');
+  const footer=neonOnPhone.locator('.neon-footer');
+  const footerY=(await footer.boundingBox()).y;
+  await scrollable.evaluate(el=>{el.scrollTop=el.scrollHeight;});
+  assert.ok(await scrollable.evaluate(el=>el.scrollTop>0),'phone can scroll through projects');
+  assert.equal((await footer.boundingBox()).y,footerY,'limits stay visible while projects scroll');
+  await phone.keyboard.press('Escape');
   assert.deepEqual(phoneErrors,[]);
   // Tray settings callouts stay whole, beside their row and clear of its button, wherever the list is scrolled.
   const misplaced=[];
   for(const [width,height] of [[320,568],[390,844],[1440,900]]){
-    const tray=await b.newPage({locale:'en-US',viewport:{width,height},reducedMotion:'reduce'});const trayErrors=watch(tray);
+    const tray=await newPage({locale:'en-US',viewport:{width,height},reducedMotion:'reduce'});const trayErrors=watch(tray);
     await gotoHome(tray,url);
     await tray.locator('#tray-sheet-open').click();
     const list=tray.locator('#tray-settings'),callout=list.locator('.cala-callout[data-shown]');
     const rows=await list.locator('[data-slot-detail]').evaluateAll(buttons=>buttons.map(button=>button.dataset.slotDetail));
-    assert.equal(rows.length,7);
+    assert.equal(rows.length,8);
     const check=async(id,position)=>{
       await tray.evaluate(()=>settingsCallout.dismiss());
       const button=list.locator(`[data-slot-detail="${id}"]`);
@@ -435,9 +483,8 @@ run(async()=>{const b=await launch(engine);try{
       await check(id,'row '+position);
     }
     assert.deepEqual(trayErrors,[]);
-    await tray.close();
   }
   assert.deepEqual(misplaced,[],'Tray settings callouts');
   assert.deepEqual(errors,[]);
-  console.log(engine,'→ 20 mosaicos (',grid.cols,'columnas a 1440), Clima por teclado con °C/°F, Desarrollo = 4, hoja por widget con Esc y foco, anterior/siguiente, ?w=calendar con Unirse, Disco → Más → restablecer, #feature-tray → #widgets, barra de la hoja de 320 a 430 px, avisos de Bandeja junto a su fila');
-}finally{await b.close();}});
+  console.log(engine,'→ 21 mosaicos (',grid.cols,'columnas a 1440), Clima por teclado con °C/°F, Desarrollo = 5, hoja por widget con Esc y foco, anterior/siguiente, ?w=calendar con Unirse, Disco → Más → restablecer, #feature-tray → #widgets, barra de la hoja de 320 a 430 px, avisos de Bandeja junto a su fila');
+}finally{await browser?.close();}});

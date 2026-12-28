@@ -44,15 +44,15 @@ const divider = '<hr>';
 const widgets = [
   ['wifi','wifi',316], ['volume','sound',316], ['claude-codex','provider-spark',380],
   ['system','cpu',420], ['disk','disk',380], ['docker','whale',380], ['servers','rack',380],
-  ['projects','code',380], ['mail','envelope',380], ['tasks','checklist',380], ['battery','battery',316],
+  ['projects','code',380], ['neon','neon',380], ['mail','envelope',380], ['tasks','checklist',380], ['battery','battery',316],
   ['keyboard','keyboard',316], ['bluetooth','bluetooth',316], ['brightness','sun',316],
   ['user','person',316], ['downloads','download-circle',316], ['trash','trash',316],
   ['weather','weather-cloud',336], ['music','music',336], ['calendar','calendar',380], ['join','video',380]
 ];
 const widgetById = Object.fromEntries(widgets.map(widget => [widget[0],widget]));
 const widgetName = id => caption('widget.' + id + '.name');
-const barDefaults = widgets.slice(0,11).map(([id]) => id);
-const moreDefaults = widgets.slice(11,17).map(([id]) => id);
+const barDefaults = widgets.slice(0,12).map(([id]) => id);
+const moreDefaults = widgets.slice(12,18).map(([id]) => id);
 const appIcons = {files:'finder',browser:'safari',mailApp:'mail',notes:'notes',terminal:'terminal',previewApp:'preview',chrome:'chrome',slack:'slack'};
 function appImage(id) {
   const file = appIcons[id];
@@ -391,6 +391,49 @@ function weatherPanel(scene) {
     </dl>` + foot('gear','weatherSettings');
 }
 
+// Fictitious Free-plan projects, ordered by usage like the Cala panel.
+const neonProjects = [
+  {name:'sample-shop', organization:'Sample Studio', transfer:3.9, compute:41.5},
+  {name:'sample-blog', organization:'Sample Labs', transfer:0.12, compute:18},
+];
+const neonMetrics = [
+  {key:'transfer', title:'neonTransfer', unit:'GB', limit:5, digits:2},
+  {key:'compute', title:'neonCompute', unit:'CU-h', limit:100, digits:1}
+];
+const neonLeft = (used,limit) => Math.floor((limit - used) / limit * 100 + 1e-9);
+const neonSampleLeft = neonLeft(neonProjects[0].transfer,neonMetrics[0].limit);
+const neonSummary = () => fill(app('neonLeft'),{percent:neonSampleLeft});
+function neonPanel(scene) {
+  const locale = language === 'es' ? 'es-ES' : 'en-US';
+  const readAt = scene.sample.neonReadAt ?? new Date(2026,11,28,8,18);
+  const clock = new Intl.DateTimeFormat(locale,{hour:'numeric',minute:'2-digit'}).format(readAt);
+  const lastRead = label('neonLastRead',{time:clock});
+  const cards = neonProjects.map(project => {
+    const measures = neonMetrics.map(({key,title,unit,limit,digits}) => {
+      const used = project[key];
+      const left = neonLeft(used,limit);
+      const number = new Intl.NumberFormat(locale,{maximumFractionDigits:digits});
+      return `<div class="neon-meter" data-low="${left <= 25}">
+        ${line(`<span class="grow">${a(title)}</span>`,`<strong>${label('neonLeft',{percent:left})}</strong>`)}
+        ${track((limit - used) / limit * 100,'var(--neon-meter)')}
+        <small class="subtle">${label(key === 'transfer' ? 'neonTransferUsage' : 'neonComputeUsage',{
+          remaining:number.format(limit - used),used:number.format(used),limit,unit
+        })}</small>
+      </div>`;
+    }).join('');
+    return `<section class="native-card neon-project">
+      ${line(`<div class="grow"><h4>${esc(project.name)}</h4><small class="subtle">${esc(project.organization)}</small></div>`,
+        iconButton('external-arrow','neonOpenProject','neon-project',project.name))}
+      ${measures}<small class="subtle">${a('neonReset')}</small>
+    </section>`;
+  }).join('');
+  return `<header class="native-head neon-head">${icon('neon')}<span class="grow">${a('neon')}</span>
+    <small class="subtle">${lastRead}</small>
+    ${iconButton('refresh','refresh','neon-refresh')}
+    ${iconButton('gear','neonSettings','neon-settings')}
+    </header><div class="neon-projects">${cards}</div><footer class="neon-footer subtle">${a('neonLimits')}</footer>`;
+}
+
 function serverPanel(scene) {
   const samples = [['component-library','Vite',5173,'bolt',215],['studio-web','Next.js',3000,'triangle',300],['studio-data','PostgreSQL',5432,'database',100]];
   const visible = samples.filter(([name]) => !scene.sample.stopped.includes(name));
@@ -563,7 +606,7 @@ function tasksPanel(scene) {
 const widgetPanels = {
   system:systemPanel,'system-details':systemDetails,disk:diskPanel,'claude-codex':quotasPanel,
   calendar:calendarPanel,join:calendarPanel,servers:serverPanel,docker:dockerPanel,
-  projects:projectPanel,mail:mailPanel,tasks:tasksPanel,weather:weatherPanel
+  projects:projectPanel,neon:neonPanel,mail:mailPanel,tasks:tasksPanel,weather:weatherPanel
 };
 // SB: display, bar, live thumbnail, switcher and Zones share the same model.
 const scheme = matchMedia('(prefers-color-scheme:light)');
@@ -646,7 +689,7 @@ function samples() {
   return {
     wifi:true,network:'Studio Network',sound:true,volume:63,brightness:68,bluetooth:true,devices:['Studio Headphones'],
     lowPower:false,keyboard:'US',profile:'Alex Rivera',trash:4,metric:'processor',systemExpanded:false,month:0,stopped:[],weatherUnit:'weatherC',
-    docker:true,dockerChanges:{},dockerRemoved:new Set(),dockerConfirm:null,dockerCollapsed:[],dockerTab:'containers',projectTab:'activity',projectOpen:null,
+    docker:true,dockerChanges:{},dockerRemoved:new Set(),dockerConfirm:null,dockerCollapsed:[],dockerTab:'containers',projectTab:'activity',projectOpen:null,neonReadAt:null,
     mailRead:[],mailRemoved:[],mailSelected:[],mailOpen:null,mailUnread:[],taskList:'Studio',taskDetails:{},taskDates:fixtureTaskDates('Studio'),taskDone:[],taskAdding:false,taskEditing:null,taskEdits:{},customTasks:[]
   };
 }
@@ -1025,6 +1068,7 @@ class Display {
     if (id === 'mail') return reading('envelope',String(sampleMessages.filter((_,i)=>unreadMail(this.sample,i)).length || ''));
     if (id === 'tasks') return reading('checklist',dueTasks(this.sample) || '');
     if (id === 'projects') return reading('code','2');
+    if (id === 'neon') return reading('neon',neonSampleLeft + '%');
     if (id === 'volume') return icon(!this.sample.sound || this.sample.volume === 0 ? 'speaker.fill' : this.sample.volume < 34 ? 'speaker.wave.1.fill' : this.sample.volume < 67 ? 'sound' : 'speaker.wave.3.fill');
     return icon(widgetById[id][1]);
   }
@@ -1035,6 +1079,7 @@ class Display {
   }
   faceLabel(id) {
     if (id === 'weather') return [widgetName(id),a('weather' + weatherCurrent.condition),weatherTemperature(weatherCurrent.temperature,this.sample.weatherUnit)].join(', ');
+    if (id === 'neon') return widgetName(id) + ', ' + esc(neonSummary());
     return id === 'more' ? a('more') : widgetName(id);
   }
   renderBar() {
@@ -1554,7 +1599,7 @@ class Display {
     const id = this.panelId;
     if (!id) return;
     const panel = this.flyout;
-    const oldScroll = this.renderedId === id ? panel.scrollTop : 0;
+    const oldScroll = this.renderedId === id ? (panel.querySelector('.neon-projects') || panel).scrollTop : 0;
     this.renderedId = id;
     if (id === 'calendar' || id === 'join') {
       this.nextAgendaUpdate = Date.now() + uiTiming.agendaRefresh;
@@ -1575,7 +1620,9 @@ class Display {
     panel.style.transform = `scale(${zoom})`;
     panel.hidden = false;
     let fit = zoom;
-    if (this.name === 'widgets') {
+    if (id === 'neon' && this.name === 'widgets') {
+      panel.style.maxHeight = (this.root.clientHeight - 62) / zoom + 'px';
+    } else if (this.name === 'widgets') {
       // Shrink tall panels to 0.8 before scrolling, while respecting the available width.
       panel.style.maxHeight = 'none';
       const natural = panel.scrollHeight, room = this.root.clientHeight - 62;
@@ -1583,7 +1630,7 @@ class Display {
       panel.style.maxHeight = natural * fit > room ? room / fit + 'px' : 'none';
       panel.style.transform = `scale(${fit})`;
     }
-    panel.scrollTop = oldScroll;
+    (panel.querySelector('.neon-projects') || panel).scrollTop = oldScroll;
     this.positionPanel(panel,this.nativeBar.querySelector(`[data-face="${this.anchor}"]`),width,fit);
     this.scheduleWeatherRefresh();
     this.updateClock();
@@ -2510,6 +2557,16 @@ class Display {
         return;
       }
       case 'month': s.month = value === 'reset' ? 0 : s.month + Number(value); break;
+      case 'neon-refresh':
+        s.neonReadAt = new Date(Date.now());
+        announce(app('neonRefreshed'));
+        break;
+      case 'neon-settings':
+        this.explain({title:app('neonSettings'),body:t('v9.widget.neon.needs'),anchor:button,row:true});
+        return;
+      case 'neon-project':
+        this.explain({title:app('neonOpenProject'),body:value,anchor:button,row:true});
+        return;
       case 'refresh':
         if (this.panelId === 'claude-codex') {
           const provider = value === 'Codex' ? 1 : 0;
@@ -3761,7 +3818,7 @@ async function startChapter(name,button) {
 for(const button of document.querySelectorAll('[data-demo]'))button.addEventListener('click',()=>startChapter(button.dataset.demo,button).catch(console.error));
 const groups = [
   ['day',()=>t('v10.groupDay'),['calendar','weather','mail','tasks','music']],
-  ['dev',()=>t('v10.groupDev'),['claude-codex','projects','servers','docker']],
+  ['dev',()=>t('v10.groupDev'),['claude-codex','projects','neon','docker','servers']],
   ['mac',()=>t('v10.groupMac'),['system','disk','battery','downloads','trash']],
   ['quick',()=>t('v10.groupQuick'),['wifi','bluetooth','volume','brightness','keyboard','user']]
 ];
@@ -3781,12 +3838,12 @@ const initialPlacement=()=>{
     if(new Set(ids).size===ids.length && ids.every(id=>widgetOrder.includes(id)&&id!=='calendar')
         && Number.isInteger(saved.columns) && saved.columns>=3 && saved.columns<=10 && typeof saved.trayOn==='boolean'){
       const missing=widgetOrder.filter(id=>id!=='calendar'&&!ids.includes(id));
-      if(missing.every(id=>optionalWidgets.includes(id)))return {...saved,hidden:[...saved.hidden,...missing]};
+      if(missing.every(id=>optionalWidgets.includes(id)||id==='neon'))return {...saved,hidden:[...saved.hidden,...missing]};
     }
   }catch{}
   return {
     bar:['wifi','volume','claude-codex','system','servers','projects','battery'],
-    more:['keyboard','bluetooth','brightness','disk','docker','tasks','user','downloads','trash'],
+    more:['keyboard','bluetooth','brightness','disk','docker','neon','tasks','user','downloads','trash'],
     hidden:['mail',...optionalWidgets],columns:6,trayOn:true
   };
 };
@@ -3833,15 +3890,16 @@ function tileFace(id){
 // Every grid tile has the same three lines: symbol, reading and name. In the bar the clock and the keyboard are text alone, so here
 // their text becomes the reading under their symbol.
 function gridFace(id){
-  const reading={calendar:()=>`<time data-tile-clock>${esc(time(new Date(Date.now())))}</time>`,keyboard:()=>esc(displays.widgets.sample.keyboard)}[id];
+  const reading={calendar:()=>`<time data-tile-clock>${esc(time(new Date(Date.now())))}</time>`,keyboard:()=>esc(displays.widgets.sample.keyboard),neon:()=>esc(neonSummary())}[id];
   return reading?`<span class="face-stack">${icon(widgetById[id][1])}<span class="face-reading">${reading()}</span></span>`:tileFace(id);
 }
 function createWidgetList(){
   const focusId=document.activeElement?.dataset?.widget;
   widgetGrid.innerHTML=widgetOrder.map(id=>{
     const tag=tags[id]?tags[id]():'';
+    const description=id==='neon'?neonSummary():tag;
     return `<button type="button" class="widget-tile" data-widget="${id}" data-group="${groupOf(id)[0]}"
-      ${tag?`aria-description="${esc(tag)}" title="${esc(tag)}"`:''}><span class="tile-face" aria-hidden="true">${gridFace(id)}</span>
+      ${description?`aria-description="${esc(description)}"`:''} ${tag?`title="${esc(tag)}"`:''}><span class="tile-face" aria-hidden="true">${gridFace(id)}</span>
       <span class="tile-name">${widgetName(id)}</span>${tag?'<span class="tile-tag" aria-hidden="true">ⓘ</span>':''}</button>`;}).join('');
   applyFilter(false);
   if(focusId)widgetGrid.querySelector(`[data-widget="${focusId}"]`)?.focus({preventScroll:true});
@@ -3985,7 +4043,7 @@ traySheet.addEventListener('close',()=>{
 
 const slotHeading={bar:'slotBar',more:'slotMore',hidden:'slotHidden'};
 const slotMove={bar:'slotToBar',more:'slotToMore',hidden:'slotToHidden'};
-const details=new Set(['claude-codex','system','projects','disk','mail','tasks','weather']);
+const details=new Set(['claude-codex','system','projects','neon','disk','mail','tasks','weather']);
 let pickedSlot,slotDrag,slotPress,slotSuppress=false,slotMenuSource;
 const handleArt='<svg class="icon" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 7h14M5 12h14M5 17h14"/></svg>';
 function renderTraySettings(){
@@ -4130,7 +4188,8 @@ settings.addEventListener('click',event=>{
     trayPlacement.columns+=+button.dataset.columns;publishPlacement();
     settings.querySelector(`[data-columns="${button.dataset.columns}"]:not(:disabled)`)?.focus({preventScroll:true});
   } else if(button?.matches('[data-slot-detail]')){
-    settingsCallout.show({title:fill(t('v11.settingsTitle'),{name:t('v9.widget.'+button.dataset.slotDetail+'.name')}),anchor:button,glyph:icon('gear')});
+    const id=button.dataset.slotDetail;
+    settingsCallout.show({title:fill(t('v11.settingsTitle'),{name:t('v9.widget.'+id+'.name')}),body:id==='neon'?t('v9.widget.neon.needs'):undefined,anchor:button,glyph:icon('gear')});
   } else if(pickedSlot){
     const already=button?.closest('[data-slot-row]')?.dataset.slotRow===pickedSlot;
     if(already){pickedSlot=null;renderTraySettings();}
