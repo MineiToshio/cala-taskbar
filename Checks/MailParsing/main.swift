@@ -1,7 +1,9 @@
 import Foundation
+import os
 
-/// The app writes this to its debug log; the checks have no log file.
-func log(_ s: String) {}
+/// Capture diagnostics only while a check is inspecting them.
+private let capturedLog = OSAllocatedUnfairLock(initialState: [String]?.none)
+func log(_ s: String) { capturedLog.withLock { $0?.append(s) } }
 
 var passes = 0
 var failures = 0
@@ -845,6 +847,7 @@ private func errorKind(_ error: Error?) -> String {
     case MailIMAPError.missingMailbox?: return "missingMailbox"
     case MailIMAPError.staleMessage?: return "staleMessage"
     case MailIMAPError.server?: return "server"
+    case is CancellationError: return "cancelled"
     default: return "other(\(String(describing: error)))"
     }
 }
@@ -988,7 +991,7 @@ private func checkMailActions(tuning: MailIMAPTuning = .conservative) async thro
                && readAll.server.commands.contains("UID SEARCH UNSEEN"))
     let many = (1...650).map { UInt32($0) }
     let bulk = await run("IDLE", gmailList, unseen: many.reversed()) { c, _ in try await c.markAllRead() }
-    func set(_ r: ClosedRange<Int>) -> String { #"UID STORE \#(r.map(String.init).joined(separator: ",")) +FLAGS.SILENT (\Seen)"# }
+    func set(_ r: ClosedRange<Int>) -> String { #"UID STORE \#(r.lowerBound):\#(r.upperBound) +FLAGS.SILENT (\Seen)"# }
     expect("Mark all read splits 650 unseen UIDs into sorted batches of 300, 300 and 50",
            bulk.server.mutating == [set(1...300), set(301...600), set(601...650)])
     let none = await run("IDLE", gmailList) { c, _ in try await c.markAllRead() }
@@ -1003,7 +1006,7 @@ private func checkMailActions(tuning: MailIMAPTuning = .conservative) async thro
     let moveRefused = await run("MOVE", gmailList, failing: ["UID MOVE": "§ NO [OVERQUOTA] cannot move\r\n"], trash)
     expect("MOVE answered NO: the error surfaces and MOVE is the only mutating command",
            errorKind(moveRefused.error) == "rejected" && moveRefused.server.mutating == [#"UID MOVE 42 "[Gmail]/Trash""#]
-               && neverPurges(moveRefused.server))
+               && !moveRefused.server.commands.contains { $0.hasPrefix("UID FETCH") } && neverPurges(moveRefused.server))
     let moveBad = await run("MOVE", gmailList, failing: ["UID MOVE": "§ BAD unknown command\r\n"], archive)
     expect("MOVE answered BAD: the error surfaces and nothing follows",
            errorKind(moveBad.error) == "rejected" && moveBad.server.mutating == [#"UID MOVE 42 "[Gmail]/All Mail""#]
@@ -1028,9 +1031,6 @@ private func checkMailActions(tuning: MailIMAPTuning = .conservative) async thro
     expect("UID EXPUNGE answered NO: the error surfaces after the full sequence",
            errorKind(expungeRefused.error) == "rejected" && expungeRefused.server.mutating == copy3(#""[Gmail]/Trash""#)
                && safe(expungeRefused.server))
-    let storeSeenRefused = await run("MOVE", gmailList, failing: ["UID STORE": "§ NO read-only\r\n"]) { c, m in try await c.markRead(m) }
-    expect("Mark read answered NO: the error surfaces", errorKind(storeSeenRefused.error) == "rejected"
-           && storeSeenRefused.server.mutating == [#"UID STORE 42 +FLAGS.SILENT (\Seen)"#])
     let listRefused = await run("MOVE", gmailList, failing: ["LIST": "§ NO list failed\r\n"], trash)
     expect("LIST answered NO: the delete fails before any mutating command",
            listRefused.error != nil && listRefused.server.mutating.isEmpty)
@@ -1056,6 +1056,111 @@ do { try await checkMailActions() } catch { expect("Mail action wire checks ran"
 checkSuffix = " [.fast]"
 do { try await checkMailActions(tuning: .fast) } catch { expect("Mail action wire checks ran", false) }
 checkSuffix = ""
+
+private func checkSeenRefusals() async {
+    func message(_ uid: UInt32) -> MailMessage {
+        MailMessage(id: "unit@example.test#7#\(uid)", accountID: "unit@example.test", uid: uid, fromName: "",
+                    fromAddress: "", subject: "", snippet: "", date: .distantPast, unread: true,
+                    gmailThreadID: nil, gmailMessageID: nil, uidValidity: 7)
+    }
+    func run(_ exchanges: [Exchange], expecting expected: String = "none", pause: @escaping () async throws -> Void = {},
+             _ action: (MailIMAP) async throws -> Void) async -> Bool {
+        let stream = MailTranscript(handshake("IDLE", wirePassword: "pw") + exchanges)
+        let connection = MailIMAP(socket: stream, tuning: .fast, seenRetryPause: pause)
+        let error: Error?
+        do {
+            try await connection.open(email: "unit@example.test", password: "pw")
+            try await action(connection)
+            error = nil
+        } catch let failure { error = failure }
+        let refusalMatches = expected == "server" || connection.lastCommandRefused == (expected == "rejected")
+        return stream.completed && errorKind(error) == expected && refusalMatches
+    }
+
+    expect("An empty Seen selection sends no command", await run([]) { try await $0.setSeen([], seen: true) })
+
+    let store = #"UID STORE 42 +FLAGS.SILENT (\Seen)"#
+    func fetch(_ tag: Int, _ flags: String? = "") -> Exchange {
+        let rows = flags.map { "* 1 FETCH (UID 42 FLAGS (\($0)))\r\n" } ?? ""
+        return Exchange("C\(tag) UID FETCH 42 (UID FLAGS)", rows + "C\(tag) OK fetched\r\n")
+    }
+    let no = Exchange("C4 \(store)", "C4 NO System Error (Failure)\r\n")
+    expect("Seen NO UNAVAILABLE is recovered when flags confirm the write",
+           await run([Exchange("C4 \(store)", "C4 NO [UNAVAILABLE] try later\r\n"), fetch(5, #"\Seen"#)]) {
+               try await $0.markRead(message(42))
+           })
+    expect("Seen STORE authentication refusal keeps its original server error without a FETCH",
+           await run([Exchange("C4 \(store)", "C4 NO [AUTHENTICATIONFAILED] expired\r\n")], expecting: "server") {
+               try await $0.markRead(message(42))
+           })
+    expect("Seen BAD UNAVAILABLE skips recovery",
+           await run([Exchange("C4 \(store)", "C4 BAD [UNAVAILABLE] failed\r\n")], expecting: "server") {
+               try await $0.markRead(message(42))
+           })
+    expect("Seen STORE BYE skips recovery",
+           await run([Exchange("C4 \(store)", "* BYE [UNAVAILABLE] closing\r\n")], expecting: "server") {
+               try await $0.markRead(message(42))
+           })
+    expect("Seen NO with a missing UID uses the stale-message result",
+           await run([no, fetch(5, nil)], expecting: "staleMessage") { try await $0.markRead(message(42)) })
+    expect("Seen BAD is rejected without a FETCH or retry",
+           await run([Exchange("C4 \(store)", "C4 BAD [CLIENTBUG] invalid command\r\n")], expecting: "rejected") {
+               try await $0.markRead(message(42))
+           })
+    expect("Seen NO in a read-only mailbox is verified once without a retry",
+           await run([Exchange("C4 \(store)", "C4 NO [READ-ONLY] mailbox read-only\r\n"), fetch(5)], expecting: "rejected") {
+               try await $0.markRead(message(42))
+           })
+    expect("Seen verification BAD reports the original STORE refusal",
+           await run([no, Exchange("C5 UID FETCH 42 (UID FLAGS)", "C5 BAD [CLIENTBUG] refused\r\n")], expecting: "rejected") {
+               try await $0.markRead(message(42))
+           })
+
+    let many = [Exchange(#"C4 UID STORE 42:44 -FLAGS.SILENT (\Seen)"#, "C4 NO temporary failure\r\n"),
+                Exchange("C5 UID FETCH 42:44 (UID FLAGS)", "* 1 FETCH (UID 42 FLAGS ())\r\n"
+                    + #"* 2 FETCH (UID 43 FLAGS (\Seen))"# + "\r\nC5 OK fetched\r\n"),
+                Exchange(#"C6 UID STORE 43 -FLAGS.SILENT (\Seen)"#, "C6 OK stored\r\n")]
+    expect("Bulk mark unread NO then OK retries only the UID still needing the change",
+           await run(many) { try await $0.setSeen([message(42), message(43), message(44)], seen: false) })
+
+    let refusals = [Exchange("C4 UID SEARCH UNSEEN", "* SEARCH 42 43\r\nC4 OK searched\r\n")]
+        + [5, 7, 9].flatMap { tag in
+            [Exchange("C\(tag) \(store)", "C\(tag) NO [OVERQUOTA] refused\r\n"), fetch(tag + 1)]
+        }
+    expect("Mark all read persistent NO is rejected after two retries and three verifications",
+           await run(refusals, expecting: "rejected") { try await $0.markAllRead(through: 42, validity: 7) })
+    expect("Mark all read recovers when only the final verification finds Seen",
+           await run(Array(refusals.dropLast()) + [fetch(10, #"\Seen"#)]) {
+               try await $0.markAllRead(through: 42, validity: 7)
+           })
+    expect("Mark all read succeeds if all target UIDs vanish after SEARCH",
+           await run(Array(refusals.prefix(2)) + [fetch(6, nil)]) { try await $0.markAllRead(through: 42, validity: 7) })
+
+    let cancelled = Task {
+        await run([no, fetch(5)], expecting: "cancelled", pause: {
+            withUnsafeCurrentTask { $0?.cancel() }
+            try await Task.sleep(for: .seconds(30))
+        }) { try await $0.markRead(message(42)) }
+    }
+    expect("Cancelling the Seen retry pause sends no further STORE", await cancelled.value)
+
+    capturedLog.withLock { $0 = [] }
+    let login = MailTranscript([Exchange(#"C1 LOGIN "unit@example.test" "pw""#,
+                                        "C1 NO [alice-123] private subject from user@example.test\r\n")])
+    let connection = MailIMAP(socket: login)
+    do { try await connection.open(email: "unit@example.test", password: "pw") } catch {}
+    let refused = await run(refusals, expecting: "rejected") { try await $0.markAllRead(through: 42, validity: 7) }
+    let lines = capturedLog.withLock { entries in
+        defer { entries = nil }
+        return entries ?? []
+    }
+    expect("Refusal timing logs a known response code and masks private atoms and text",
+           login.completed && refused && lines.contains { $0.contains("cmd=\"LOGIN\"") && $0.contains("status=NO code=OTHER") }
+               && lines.contains { $0.contains("status=NO code=OVERQUOTA") }
+               && !lines.contains { $0.contains("alice-123") || $0.contains("private subject") || $0.contains("user@example.test") })
+}
+
+await checkSeenRefusals()
 
 expect("Preview tolerates a truncated Base64 padding pair",
        MailMIME.snippet(wire("TQ="), headers: ["content-transfer-encoding": "base64"]) == "M")
@@ -1327,6 +1432,7 @@ do { try await checkMailServiceCredentialWait() } catch { expect("MailService cr
 do { try await checkMailServicePagingLifecycle() } catch { expect("MailService paging lifecycle", false) }
 do { try await checkMailServiceQueuedRead() } catch { expect("MailService queued read", false) }
 do { try await checkMailServicePartialMarkAll() } catch { expect("MailService partial mark-all", false) }
+do { try await checkMailServiceSeenRecovery() } catch { expect("MailService Seen recovery", false) }
 do { try await checkMailServiceAttachmentLists() } catch { expect("MailService attachment lists", false) }
 do { try await checkMailServiceInterruptedMoveRecheck() } catch { expect("MailService move rechecks", false) }
 do { try await checkMailServiceStoppedRead() } catch { expect("MailService stopped read", false) }

@@ -69,6 +69,7 @@ final class MailIMAP {
     /// One response may carry a 50 MB attachment, base64-encoded.
     fileprivate static let responseSizeLimit = 72 * 1024 * 1024
     private static let commandTimeout = MailLink.commandTimeout
+    private static let seenRetryDelayMS = 150
     /// Body downloads (fast tuning) fail only after this long without a single byte, however long the whole reply takes.
     static let bodyStallMS = 20_000
 
@@ -84,22 +85,26 @@ final class MailIMAP {
 
     private let socket: MailIMAPTransport
     private let provider: MailProvider
+    private let seenRetryPause: () async throws -> Void
     let tuning: MailIMAPTuning
 
     convenience init(provider: MailProvider = .gmail) {
         self.init(socket: MailIMAPSocket(host: provider.host, port: provider.port), provider: provider, tuning: .fast)
     }
 
-    init(socket: MailIMAPTransport, provider: MailProvider = .gmail, tuning: MailIMAPTuning = .conservative) {
+    init(socket: MailIMAPTransport, provider: MailProvider = .gmail, tuning: MailIMAPTuning = .conservative,
+         seenRetryPause: @escaping () async throws -> Void = { try await Task.sleep(for: .milliseconds(MailIMAP.seenRetryDelayMS)) }) {
         self.socket = socket
         self.provider = provider
         self.tuning = tuning
+        self.seenRetryPause = seenRetryPause
     }
     private var nextTag = 0
     private var capabilities: Set<String> = []
     private var supportsIdle = false
     private var exists = 0
     private var validity: UInt32?
+    private var mailboxReadOnly = false
     private var revision = 0
     private var archiveAvailable: Bool?
     private var mailboxCache: [MailIMAPMailbox]?
@@ -109,7 +114,8 @@ final class MailIMAP {
     /// Smoothed round trip of small commands, in milliseconds (0 until measured).
     private var roundTripMS = 0
     /// The last command failed because the server answered it NO or BAD (the connection is fine).
-    private(set) var lastCommandRefused = false
+    var lastCommandRefused: Bool { lastRefusal != nil }
+    private var lastRefusal: (status: String, code: String?, readOnly: Bool)?
     private(set) var lastMoveStage = MoveStage.none
     /// Tags of read-only commands given up on after a timeout: their late tagged answers are skipped.
     private var abandonedTags: Set<String> = []
@@ -663,13 +669,11 @@ final class MailIMAP {
     }
 
     func markRead(_ message: MailMessage) async throws {
-        try validate(message)
-        _ = try await command("UID STORE \(message.uid) +FLAGS.SILENT (\\Seen)")
+        try await setSeen([message], seen: true)
     }
 
     func markUnread(_ message: MailMessage) async throws {
-        try validate(message)
-        _ = try await command("UID STORE \(message.uid) -FLAGS.SILENT (\\Seen)")
+        try await setSeen([message], seen: false)
     }
 
     /// Undoes the \Deleted flag a move left behind when its UID EXPUNGE was refused.
@@ -687,10 +691,7 @@ final class MailIMAP {
     func markAllRead(through maxUID: UInt32?, validity expected: UInt32?) async throws {
         if let expected, validity != expected { throw MailIMAPError.staleMessage }
         let uids = try await unseenUIDs().filter { uid in maxUID.map { uid <= $0 } ?? true }.sorted()
-        for first in stride(from: 0, to: uids.count, by: 300) {
-            let set = uids[first..<min(first + 300, uids.count)].map(String.init).joined(separator: ",")
-            _ = try await command("UID STORE \(set) +FLAGS.SILENT (\\Seen)")
-        }
+        try await storeSeen(uids, seen: true, allowMissing: true)
     }
 
     func archive(_ message: MailMessage) async throws {
@@ -717,12 +718,71 @@ final class MailIMAP {
 
     /// Adds or removes \Seen on every message, 300 UIDs per command.
     func setSeen(_ messages: [MailMessage], seen: Bool) async throws {
-        try validate(messages)
-        let uids = Array(Set(messages.map(\.uid))).sorted()
+        for message in messages { try validate(message) }
+        try await storeSeen(Array(Set(messages.map(\.uid))).sorted(), seen: seen)
+    }
+
+    /// A server can apply a silent STORE and still answer NO. Verify before retrying this idempotent flag change.
+    private func storeSeen(_ uids: [UInt32], seen: Bool, allowMissing: Bool = false) async throws {
+        guard !uids.isEmpty else { return }
+        let action = seen ? "+" : "-"
+        var found = false
+        var sawRefusal = false
         for first in stride(from: 0, to: uids.count, by: 300) {
-            let set = MailSyncPlanner.uidSet(Array(uids[first..<min(first + 300, uids.count)]))
-            _ = try await command("UID STORE \(set) \(seen ? "+" : "-")FLAGS.SILENT (\\Seen)")
+            let batch = Array(uids[first..<min(first + 300, uids.count)])
+            var pending = batch
+            var retries = 0
+            var retryUntil: DispatchTime?
+            while true {
+                do {
+                    let set = MailSyncPlanner.uidSet(pending)
+                    _ = try await command("UID STORE \(set) \(action)FLAGS.SILENT (\\Seen)")
+                    if retries > 0 { MailTiming.line("seen-recovered \(timingContext) via=store retries=\(retries)") }
+                    found = true
+                    break
+                } catch {
+                    guard let refusal = lastRefusal, refusal.status == "NO" else { throw error }
+                    // A tagged NO can carry UNAVAILABLE itself or follow an untagged UNAVAILABLE.
+                    switch error {
+                    case MailIMAPError.rejected, MailIMAPError.server(.offline): break
+                    default: throw error
+                    }
+                    // Reconcile once after the operation, even if verification or a later batch fails.
+                    if !sawRefusal {
+                        revision += 1
+                        sawRefusal = true
+                    }
+                    let deadline = retryUntil ?? DispatchTime.now() + .seconds(2)
+                    retryUntil = deadline
+                    lastRefusal = nil
+                    let current: [UInt32: Set<String>]
+                    do {
+                        current = try await flags(of: batch)
+                    } catch where lastCommandRefused {
+                        lastRefusal = refusal
+                        throw MailIMAPError.rejected
+                    }
+                    pending = batch.filter { uid in current[uid].map { $0.contains("\\SEEN") != seen } ?? false }
+                    guard !current.isEmpty else { break }
+                    if pending.isEmpty {
+                        MailTiming.line("seen-recovered \(timingContext) via=flags retries=\(retries)")
+                        found = true
+                        break
+                    }
+                    if !refusal.readOnly, !mailboxReadOnly, retries < 2,
+                       DispatchTime.now() + .milliseconds(Self.seenRetryDelayMS) < deadline {
+                        try await seenRetryPause()
+                        if DispatchTime.now() < deadline {
+                            retries += 1
+                            continue
+                        }
+                    }
+                    lastRefusal = refusal
+                    throw MailIMAPError.rejected
+                }
+            }
         }
+        if !allowMissing && !found { throw MailIMAPError.staleMessage }
     }
 
     /// Undoes the \Deleted flag a refused UID EXPUNGE left on these messages.
@@ -817,7 +877,10 @@ final class MailIMAP {
     /// Current flags by UID (UID FETCH set (UID FLAGS)); UIDs missing from the answer are gone from the mailbox.
     func flags(of messages: [MailMessage]) async throws -> [UInt32: Set<String>] {
         try validate(messages)
-        let uids = messages.map(\.uid)
+        return try await flags(of: messages.map(\.uid))
+    }
+
+    private func flags(of uids: [UInt32]) async throws -> [UInt32: Set<String>] {
         let responses = try await solicited(uids: uids, flags: true) {
             try await command("UID FETCH \(MailSyncPlanner.uidSet(uids)) (UID FLAGS)")
         }
@@ -995,7 +1058,7 @@ final class MailIMAP {
         try Task.checkCancellation()
         let started = MailTiming.now()
         bytesReceived = 0
-        lastCommandRefused = false
+        lastRefusal = nil
         let tag = send(command)
         do {
             let end = deadline ?? DispatchTime.now() + .seconds(timeout)
@@ -1007,7 +1070,12 @@ final class MailIMAP {
             record(command, started: started, outcome: "err=timedOut abandoned", quiet: false)
             throw MailIMAPError.timedOut
         } catch {
-            record(command, started: started, outcome: "err=\(MailTiming.describe(error))", quiet: false)
+            var outcome = "err=\(MailTiming.describe(error))"
+            if let refusal = lastRefusal {
+                outcome += " status=\(refusal.status)"
+                if let code = refusal.code { outcome += " code=\(code)" }
+            }
+            record(command, started: started, outcome: outcome, quiet: false)
             throw error
         }
     }
@@ -1041,8 +1109,11 @@ final class MailIMAP {
             if skipAbandoned(words.first) { continue }
             if words.first == Substring(tag) {
                 if status != "OK" {
-                    guard status == "NO" || status == "BAD" else { throw MailIMAPError.invalidResponse }
-                    lastCommandRefused = true
+                    guard let status, status == "NO" || status == "BAD" else { throw MailIMAPError.invalidResponse }
+                    let text = words.count == 3 ? words[2] : ""
+                    let code = Self.responseCode(in: text)
+                    let lower = text.lowercased()
+                    lastRefusal = (status, code, code == "READ-ONLY" || lower.contains("read-only") || lower.contains("read only"))
                     let reason = Self.preferredError(reported, .classify(response.line))
                     if reason == .offline && !temporaryFailure && !response.line.uppercased().contains("[UNAVAILABLE]") {
                         throw MailIMAPError.rejected
@@ -1137,6 +1208,13 @@ final class MailIMAP {
             if let validity, updated != validity { throw MailIMAPError.invalidResponse }
             validity = updated
         }
+        if words.count >= 3 {
+            switch words[2].uppercased() {
+            case "[READ-ONLY]" where kind == "OK" || kind == "NO": mailboxReadOnly = true
+            case "[READ-WRITE]" where kind == "OK": mailboxReadOnly = false
+            default: break
+            }
+        }
         guard words.count >= 3, let number = Int(words[1]), number >= 0 else { return false }
         switch words[2].uppercased() {
         case "EXISTS":
@@ -1167,6 +1245,22 @@ final class MailIMAP {
 
     private static func serverError(_ response: MailIMAPResponse) -> MailIMAPError {
         .server(.classify(response.line))
+    }
+
+    private static let knownResponseCodes: Set<String> = [
+        "ALERT", "ALREADYEXISTS", "AUTHENTICATIONFAILED", "AUTHORIZATIONFAILED", "BADCHARSET", "CANNOT", "CAPABILITY",
+        "CLIENTBUG", "CLOSED", "CONTACTADMIN", "CORRUPTION", "EXPIRED", "EXPUNGEISSUED", "HASCHILDREN", "INUSE", "LIMIT",
+        "NONEXISTENT", "NOPERM", "OVERQUOTA", "PARSE", "PRIVACYREQUIRED", "READ-ONLY", "READ-WRITE", "SERVERBUG",
+        "TRYCREATE", "UIDNOTSTICKY", "UNAVAILABLE", "UNKNOWN-CTE"
+    ]
+
+    /// A server-defined atom can contain an identifier. Only log recognized codes.
+    private static func responseCode(in text: Substring) -> String? {
+        guard text.first == "[" else { return nil }
+        guard let end = text.firstIndex(of: "]"),
+              let atom = text[text.index(after: text.startIndex)..<end].split(separator: " ").first else { return "OTHER" }
+        let code = atom.uppercased()
+        return knownResponseCodes.contains(code) ? code : "OTHER"
     }
 
     private static func preferredError(_ first: MailServerError, _ second: MailServerError) -> MailServerError {

@@ -102,6 +102,7 @@ final class FakeIMAPWorld: @unchecked Sendable {
     }
     enum Action {
         case reply(String)       // "§" is the tag
+        case applyThenReply(String)
         case hold                // no answer until `release`
         case drop                // connection closes before answering (nothing done)
         case applyThenDrop       // the server did it, the answer is lost
@@ -214,7 +215,8 @@ final class FakeIMAPWorld: @unchecked Sendable {
             let reply = normal(connection, tag: tag, command: command)
             entries[entry].status = status(of: reply)
             connection.input.append(reply)
-        case let .reply(text)?:
+        case let .reply(text)?, let .applyThenReply(text)?:
+            if case .applyThenReply = action { _ = normal(connection, tag: tag, command: command) }
             let body = text.replacingOccurrences(of: "§", with: tag)
             let reply = Data((body.hasSuffix("\r\n") ? body : body + "\r\n").utf8)
             entries[entry].status = status(of: reply)
@@ -453,7 +455,8 @@ final class MailHarness {
         if second != nil { accounts.append(MailAccount(id: Self.secondAccount, label: "B", colorIndex: 1, enabled: true, provider: .yahoo)) }
         try JSONEncoder().encode(accounts).write(to: url)
         service = MailService(accountsURL: url, makeConnection: { provider in
-            MailIMAP(socket: (provider == .yahoo ? second ?? world : world).connect(), provider: provider, tuning: tuning)
+            MailIMAP(socket: (provider == .yahoo ? second ?? world : world).connect(), provider: provider, tuning: tuning,
+                     seenRetryPause: {})
         }, readCredential: { _ in "AbcdEfghIjklMnop" }, writeCredential: { _, _ in }, bodyCache: cache)
     }
 
@@ -628,12 +631,17 @@ func checkOptimisticActions() async throws {
         expect("A5 mark unread sends -FLAGS \\Seen for that UID only",
                world.commands.contains(#"UID STORE 1 -FLAGS.SILENT (\Seen)"#))
 
+        h.record()
+        world.on("UID STORE", .applyThenReply("§ NO System Error (Failure)"))
         h.service.markRead(unreadRow)
-        _ = await h.settle { world.serverUnread == 1 }
+        let settled = await h.settle { world.serverUnread == 1 }
+        expect("A5 mark read applied despite NO: no rollback or notice",
+               settled && h.row(2)?.unread == false && h.service.notices.count == 2
+                   && h.published.allSatisfy { $0.first { $0.uid == 2 }?.unread == false })
         h.service.refresh()
         _ = await waitFor(0.2) { false }
         _ = await h.settle()
-        expect("A5 mark read accepted: stays read after the server confirms and later syncs",
+        expect("A5 mark read applied despite NO: stays read after the next sync",
                h.row(2)?.unread == false && h.service.unreadCount == 1 && h.service.notices.count == 2)
     }
 
@@ -1024,8 +1032,13 @@ func checkBodyCache() throws {
     expect("C cache: atomic writes leave no temporary files", leftovers.isEmpty)
     expect("C cache: the path never contains the account address or mailbox name",
            !file.path.contains(account) && !file.path.contains("INBOX") && file.path.hasPrefix(directory.path))
+    // Foundation can report false even when the directory carries the Time Machine exclusion marker.
+    var marker = [UInt8](repeating: 0, count: 256)
+    let markerLength = getxattr(directory.path, "com.apple.metadata:com_apple_backup_excludeItem", &marker, marker.count, 0, 0)
+    let hasMarker = markerLength > 0
+        && (try? PropertyListSerialization.propertyList(from: Data(marker.prefix(markerLength)), format: nil)) as? String == "com.apple.backupd"
     expect("C cache: the cache root is excluded from backups",
-           (try? directory.resourceValues(forKeys: [.isExcludedFromBackupKey]))?.isExcludedFromBackup == true)
+           (try? directory.resourceValues(forKeys: [.isExcludedFromBackupKey]))?.isExcludedFromBackup == true || hasMarker)
 
     let raw = fixtureAlternative
     let parsed = MailMIME.content(raw)
@@ -1972,11 +1985,143 @@ func checkMailServicePartialMarkAll() async throws {
         expect("MailService partial mark-all fixture paged", false)
         return
     }
-    world.on("UID STORE 301 ", .reply("§ NO [OVERQUOTA] refused"))
+    world.on("UID STORE 301 ", .reply("§ NO [OVERQUOTA] refused"), times: .max)
     h.service.markAllRead(accountID: nil)
     let settled = await h.settle(5, { h.service.notices.count == 1 && h.service.unreadCount == 1 && h.row(276)?.unread == false })
     expect("MailService partial mark-all refreshes badge and older flags without a manual refresh",
            settled && world.serverUnread == 1 && h.row(301)?.unread == true)
+}
+
+@MainActor
+func checkMailServiceSeenRecovery() async throws {
+    let store = #"UID STORE 2 +FLAGS.SILENT (\Seen)"#
+    let fetch = "UID FETCH 2 (UID FLAGS)"
+    let refusal = "§ NO temporary failure"
+    let cases: [(label: String, reply: FakeIMAPWorld.Action, times: Int, stores: Int, verifies: Int, read: Bool)] = [
+        ("NO then OK", .reply(refusal), 1, 2, 1, true),
+        ("persistent NO", .reply(refusal), .max, 3, 3, false),
+        ("BAD", .reply("§ BAD [CLIENTBUG] refused"), 1, 1, 0, false),
+        ("tagged UNAVAILABLE", .applyThenReply("§ NO [UNAVAILABLE] temporary failure"), 1, 1, 1, true),
+        ("untagged UNAVAILABLE", .applyThenReply("* NO [UNAVAILABLE] temporary failure\r\n§ NO failed"), 1, 1, 1, true),
+        ("untagged READ-ONLY", .reply("* NO [READ-ONLY] mailbox is read-only\r\n§ NO failed"), 1, 1, 1, false)
+    ]
+    for scenario in cases {
+        let world = FakeIMAPWorld(uids: [(1, true), (2, true)])
+        let h = try MailHarness(world: world)
+        defer { h.finish() }
+        guard await h.start(rows: 2), let row = h.row(2) else { expect("Seen recovery fixture synced", false); continue }
+        let previousFetches = world.count(fetch)
+        let previousSyncs = world.count("NOOP")
+        world.on(store, scenario.reply, times: scenario.times)
+        h.service.markRead(row)
+        let settled = await h.settle { world.count(store) >= scenario.stores }
+        expect("MailService Seen \(scenario.label) settles with the expected commands and notice",
+               settled && world.count(store) == scenario.stores && world.count(fetch) == previousFetches + scenario.verifies
+                   && world.count("NOOP") == previousSyncs + (scenario.verifies > 0 ? 1 : 0)
+                   && world.connectionCount == 1 && h.row(2)?.unread == !scenario.read && h.service.unreadCount == world.serverUnread
+                   && h.service.notices.count == (scenario.read ? 0 : 1)
+                   && h.service.notices.allSatisfy { $0.text.hasSuffix(MailFailure.rejected.localizedDescription) })
+    }
+
+    do {
+        let world = FakeIMAPWorld(uids: [(1, true), (2, true)])
+        let h = try MailHarness(world: world)
+        defer { h.finish() }
+        guard await h.start(rows: 2), let row = h.row(2) else { expect("Seen verification refusal fixture synced", false); return }
+        world.on(store, .reply(refusal))
+        world.on(fetch, .reply("§ NO [AUTHENTICATIONFAILED] refused"))
+        h.service.markRead(row)
+        let settled = await h.settle { h.service.notices.count == 1 }
+        expect("MailService reports the STORE refusal when Seen verification is refused with an auth error",
+               settled && world.count(store) == 1 && world.connectionCount == 1 && h.row(2)?.unread == true
+                   && h.service.notices.first?.text.hasSuffix(MailFailure.rejected.localizedDescription) == true)
+    }
+
+    for vanished in [false, true] {
+        let world = FakeIMAPWorld(uids: (UInt32(1)...4).map { ($0, true) })
+        let h = try MailHarness(world: world)
+        defer { h.finish() }
+        guard await h.start(rows: 4), let changed = h.row(2), let other = h.row(3) else {
+            expect("Partial Seen recovery fixture synced", false)
+            continue
+        }
+        world.on("UID STORE", .hold)
+        h.service.markRead([changed, other])
+        guard await waitFor(5, { world.heldCount == 1 }) else { expect("Seen older recovery STORE sent", false); continue }
+        world.mutate { world in
+            if let index = world.messages.firstIndex(where: { $0.uid == 2 }) { world.messages[index].unread = false }
+            if vanished { world.messages.removeAll { $0.uid == 3 } }
+        }
+        world.on("UID STORE", .reply(refusal), times: .max)
+        world.release(.reply(refusal))
+        let settled = await h.settle(5, {
+            h.row(2)?.unread == false && (vanished ? !h.shows(3) : h.row(3)?.unread == true)
+                && h.service.unreadCount == world.serverUnread
+        })
+        expect(vanished ? "Seen recovery syncs a vanished UID out of the inbox without a notice"
+                        : "Seen partial refusal reconciles inbox flags and the badge without a manual refresh",
+               settled && h.service.notices.count == (vanished ? 0 : 1) && world.count("UID STORE") == (vanished ? 1 : 3))
+    }
+
+    do {
+        let world = FakeIMAPWorld(uids: (UInt32(1)...302).map { ($0, true) })
+        let h = try MailHarness(world: world)
+        defer { h.finish() }
+        guard await h.start(rows: 25) else { expect("Batched Seen recovery fixture synced", false); return }
+        world.on("UID STORE 1:300 ", .applyThenReply(refusal))
+        world.on("UID STORE 301:302 ", .timeOut)
+        h.service.markAllRead(accountID: nil)
+        let settled = await h.settle { world.connectionCount == 2 && h.service.unreadCount == 0 && world.serverUnread == 0 }
+        expect("A timeout in the next Seen batch reconnects and resumes the action after an earlier batch recovered",
+               settled && world.count("UID STORE 1:300 ") == 1 && world.count("UID STORE 301:302 ") == 2 && h.service.notices.isEmpty)
+    }
+
+    do {
+        let world = FakeIMAPWorld(uids: (UInt32(1)...301).map { ($0, true) })
+        let h = try MailHarness(world: world)
+        defer { h.finish() }
+        guard await h.start(rows: 25) else { expect("301-message Seen fixture synced", false); return }
+        for count in stride(from: 50, through: 325, by: 25) {
+            h.service.loadOlder(accountID: nil)
+            guard await h.settle(5, { h.service.messages.count == min(count, 301) }) else {
+                expect("301-message Seen fixture paged", false)
+                return
+            }
+        }
+        let syncs = world.count("NOOP")
+        world.on("UID STORE 1:300 ", .reply(refusal))
+        world.on("UID STORE 301 ", .reply(refusal), times: .max)
+        h.service.markRead(h.service.messages)
+        let settled = await h.settle { h.service.notices.count == 1 }
+        expect("A 301-message selection syncs the inbox once when its first Seen batch recovers and its second is refused",
+               settled && world.count("NOOP") == syncs + 1 && world.count("UID STORE 1:300 ") == 2
+                   && world.count("UID STORE 301 ") == 3 && world.serverUnread == 1 && h.service.unreadCount == 1
+                   && h.service.messages.prefix(25).filter(\.unread).map(\.uid) == [301])
+        // The normal panel refresh also reads flags for pages outside the inbox window.
+        h.service.refresh()
+        let olderSettled = await h.settle { h.service.messages.filter(\.unread).map(\.uid) == [301] }
+        expect("The regular older-page refresh matches all 301 rows to the server without sending another STORE",
+               olderSettled && h.service.messages.count == 301 && world.count("UID STORE") == 5)
+    }
+
+    do {
+        let world = FakeIMAPWorld(uids: [(1, true), (2, true)])
+        let h = try MailHarness(world: world)
+        defer { h.finish() }
+        guard await h.start(rows: 2) else { expect("Seen verification BAD fixture synced", false); return }
+        let syncs = world.count("NOOP")
+        world.on("UID STORE 1:2 ", .reply(refusal))
+        world.on("UID STORE 1:2 ", .hold)
+        h.service.markRead(h.service.messages)
+        guard await waitFor(5, { world.heldCount == 1 }) else { expect("Seen verification BAD fixture retried STORE", false); return }
+        world.mutate { $0.messages[0].unread = false }
+        world.on("UID FETCH 1:2 (UID FLAGS)", .reply("§ BAD [CLIENTBUG] verification refused"))
+        world.release(.reply(refusal))
+        let settled = await h.settle { h.service.notices.count == 1 }
+        expect("A Seen STORE that partially applies before verification answers BAD syncs the affected rows once",
+               settled && world.count("NOOP") == syncs + 1 && world.count("UID STORE") == 2
+                   && h.service.messages.filter(\.unread).map(\.uid) == [2] && h.service.unreadCount == world.serverUnread)
+    }
 }
 
 @MainActor
