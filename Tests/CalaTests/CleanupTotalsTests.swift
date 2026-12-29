@@ -49,6 +49,21 @@ final class CleanupTotalsTests: XCTestCase {
         XCTAssertEqual(wrong, 0, "up to \(worst) bytes: \(example)")
     }
 
+    /// Figures that `diskBytes` can't print exactly in the unit of the largest part: 999 bytes reads "1 kB",
+    /// and figures rounded up on one side can add up past the next unit, where fewer digits are printed.
+    func testFiguresAtAUnitBoundaryAddUp() throws {
+        var breakdowns = [CleanupDeletionBreakdown(selected: .init(bytes: 0), deleted: 289, retained: .init(bytes: 507), later: 203)]
+        for bytes: Int64 in [997, 998, 999, 1_000, 1_001, 999_999, 1_000_001, 999_950_000, 999_999_999, 1_000_000_001,
+                             999_999_999_999, 1_000_000_000_001] {
+            breakdowns.append(.init(selected: .init(bytes: 0), deleted: bytes))
+            breakdowns.append(.init(selected: .init(bytes: bytes), deleted: bytes / 2, retained: .init(bytes: bytes - bytes / 2)))
+        }
+        for (part, total): (Int64, Int64) in [(333_500, 999_999), (333_350_000, 999_999_999), (333_335_000_000, 999_999_999_999)] {
+            breakdowns.append(.init(selected: .init(bytes: part), deleted: total, backup: part))
+        }
+        for breakdown in breakdowns { XCTAssertEqual(try gap(breakdown), 0, "\(breakdown.lines.map(\.size))") }
+    }
+
     func testTheReviewedSplitsAddUp() throws {
         for breakdown in [
             CleanupDeletionBreakdown(selected: .init(bytes: 1_000_000_000), deleted: 995_000_000, retained: .init(bytes: 5_000_000)),

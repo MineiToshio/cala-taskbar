@@ -238,7 +238,8 @@ struct CleanupDeletionBreakdown: Equatable {
         case 1_000_000_000_000...: return 10_000_000_000
         case 1_000_000_000...: return 10_000_000
         case 1_000_000...: return 100_000
-        case 1_000...: return 1_000
+        // `diskBytes` prints 999 bytes as "1 kB".
+        case 999...: return 1_000
         default: return 1
         }
     }
@@ -269,9 +270,19 @@ struct CleanupDeletionBreakdown: Equatable {
         let extra = Cause.allCases.compactMap { cause in sides.extras[cause].flatMap { $0 > 0 ? (cause, $0) : nil } }
         let left = [selected.bytes, backup] + extra.map(\.1)
         let right = [deleted, retained.bytes, pending.bytes, later, laterEstimated] + short.map(\.1)
-        let unit = Self.unit(for: (left + right).max() ?? 0)
-        let leftUnits = left.map { ($0 + unit / 2) / unit }
-        let rightUnits = isKnown ? Self.apportion(right, unit: unit, total: leftUnits.reduce(0, +)) : right.map { ($0 + unit / 2) / unit }
+        func rounded(_ unit: Int64) -> (left: [Int64], right: [Int64]) {
+            let leftUnits = left.map { ($0 + unit / 2) / unit }
+            return (leftUnits, isKnown ? Self.apportion(right, unit: unit, total: leftUnits.reduce(0, +)) : right.map { ($0 + unit / 2) / unit })
+        }
+        var unit = Self.unit(for: (left + right).max() ?? 0)
+        var (leftUnits, rightUnits) = rounded(unit)
+        // Rounding can carry a figure past the next unit, where `diskBytes` prints fewer digits (1,001 kB is "1 MB").
+        let top = (leftUnits + rightUnits).max() ?? 0
+        let coarser = Self.unit(for: top * unit - unit)
+        if coarser > unit {
+            unit = coarser
+            (leftUnits, rightUnits) = rounded(unit)
+        }
 
         func size(_ bytes: Int64, _ units: Int64) -> String {
             // It is there, but no digit on this scale can show it.
