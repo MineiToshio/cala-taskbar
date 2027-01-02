@@ -25,6 +25,7 @@ class RenderedCopy(HTMLParser):
         self.copy = []
         self.labels = []
         self.runtime = []
+        self.commands = []
         self.target = None
         self.locale = None
         self.feed(html)
@@ -41,6 +42,8 @@ class RenderedCopy(HTMLParser):
         if tag == 'script' and attrs.get('id') == 'cala-strings':
             assert attrs['type'] == 'application/json'
             self.target = (tag, self.runtime, attrs['id'], [])
+        if tag == 'code' and attrs.get('id') == 'install-command':
+            self.target = (tag, self.commands, attrs['id'], [])
 
     def handle_data(self, data):
         if self.target:
@@ -74,6 +77,14 @@ music_copy = {
     'native.musicService', 'native.musicSignIn',
 }
 storage_copy = {'native.purgeableNote'}
+install_edits = {'blockA', 'blockQ', 'dmgStep2', 'lower.unlockOnce', 'unlockLink'}
+install_markup = tuple('install.' + key for key in (
+    'warningExplanation', 'officialSource', 'warningExample', 'warningTitle', 'warningText',
+    'trash', 'done', 'mac15', 'openApplications', 'chooseDone', 'restoreFromDmg',
+    'findSettings', 'allow', 'reopen', 'mac14', 'rightClick', 'confirmOpen', 'once',
+    'terminalTitle', 'terminalHow', 'terminalWhat', 'copyCommand', 'stepsLink',
+))
+install_copy = set(install_markup) | {'install.copyCommandError'}
 neon_markup = ('v9.widget.neon.name', 'neonPrivacy')
 neon_copy = set(neon_markup) | {'v9.widget.neon.benefit', 'v9.widget.neon.needs'} | {
     'native.neon' + suffix for suffix in (
@@ -104,7 +115,7 @@ claim_prefixes = ('v10.', 'v11.', 'v12.')
 same = {'v11.demoTag', 'v11.keyTab', 'v12.content.files.dmg'}
 for key in en:
     assert isinstance(en[key], str) and isinstance(es[key], str), key
-    if key in legal | report_edits | report_faq | app_sync_edits | tour_copy | weather_copy | music_copy | storage_copy | neon_copy:
+    if key in legal | report_edits | report_faq | app_sync_edits | tour_copy | weather_copy | music_copy | storage_copy | neon_copy | install_edits | install_copy:
         assert en[key].strip() and es[key].strip(), f'Empty production string: {key}'
     assert sorted(re.findall(r'\{\w+\}', en[key])) == sorted(re.findall(r'\{\w+\}', es[key])), key
     if key == 'tour.count':
@@ -128,18 +139,26 @@ for lang, phrases in disclosures.items():
     assert f'- **Neon.** {values[lang]["neonPrivacy"]}' in policy, f'{lang}: Neon disclosure'
 
 approved_markup = RenderedCopy((design / 'index.html').read_text())
+repo = root.parent.parent
 for lang, dictionary in values.items():
     approved = load((design / 'i18n' / f'{lang}.json').read_text()) | changed[lang]
-    expected_keys = approved.keys() | legal | report_faq | tour_copy | weather_copy | music_copy | storage_copy | neon_copy
+    expected_keys = approved.keys() | legal | report_faq | tour_copy | weather_copy | music_copy | storage_copy | neon_copy | install_copy
     assert dictionary.keys() == expected_keys, f'{lang}: {sorted(dictionary.keys() ^ expected_keys)}'
-    differences = [key for key, value in approved.items() if dictionary[key] != value and key not in report_edits | app_sync_edits]
+    differences = [key for key, value in approved.items() if dictionary[key] != value and key not in report_edits | app_sync_edits | install_edits]
     assert not differences, (lang, differences)
 
     page = RenderedCopy((root / 'out' / lang / 'index.html').read_text())
     assert page.locale == lang, page.locale
+    readme = (repo / ('README.md' if lang == 'en' else 'README.es.md')).read_text()
+    option = 'Option' if lang == 'en' else 'Opción'
+    command = re.search(rf'^### {option} 1:.*?\n```bash\n([^\n]+)\n```', readme, re.M | re.S)[1]
+    assert page.commands == [('install-command', command)], (lang, page.commands)
+    assert [(key, value) for key, value in page.copy if key in install_copy] == [
+        (key, dictionary[key]) for key in install_markup
+    ]
     for kind in ('copy', 'labels'):
         actual = [(key, value) for key, value in getattr(page, kind)
-                  if key not in legal | report_faq | tour_controls | set(weather_faq) | set(neon_markup)]
+                  if key not in legal | report_faq | tour_controls | set(weather_faq) | set(neon_markup) | install_copy]
         expected = [(key, dictionary[key]) for key, _ in getattr(approved_markup, kind) if key not in tour_controls]
         assert actual == expected, (
             lang, kind, 'counts', len(actual), len(expected),

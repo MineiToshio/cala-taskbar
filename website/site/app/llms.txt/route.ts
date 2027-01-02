@@ -13,8 +13,14 @@ The Music widget plays YouTube Music inside Cala. Browse your library, search fo
 
 The Neon widget shows remaining Free plan transfer and compute by project. To show it in the bar, sign in to Neon CLI (neonctl) and connect Neon in Cala’s Settings → Integrations.
 
+On the first launch after a browser download, macOS shows a warning because Cala is not notarized by Apple. The installation guide explains the one-time approval for macOS 14 and 15 or later, and offers a Terminal command that skips the warning.
+
+La primera vez que abres Cala tras descargarla desde el navegador, macOS muestra un aviso porque Apple no la ha notarizado. La guía explica cómo autorizar Cala una sola vez en macOS 14 y en macOS 15 o posterior. También ofrece un comando de Terminal que evita el aviso.
+
 - English: ${origin}${homePaths.en}
 - Español: ${origin}${homePaths.es}
+- Installation guide: ${origin}${homePaths.en}#install
+- Guía de instalación: ${origin}${homePaths.es}#install
 - Privacy Policy: ${origin}${legalPaths.privacy.en}
 - Política de privacidad: ${origin}${legalPaths.privacy.es}
 - Terms: ${origin}${legalPaths.terms.en}

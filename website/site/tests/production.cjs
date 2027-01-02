@@ -480,6 +480,7 @@ run(async () => {
     }
     assert.ok(files['robots.txt'].includes('Sitemap: ' + origin + '/sitemap.xml'));
     assert.ok(files['llms.txt'].includes(download));
+    for (const path of Object.values(paths.home)) assert.ok(files['llms.txt'].includes(origin + path + '#install'));
     const weatherSummary=files['llms.txt'].split('\n').find(line=>line.includes('Weather tray widget'));
     assert.match(weatherSummary,/six-hour forecast, a seven-day forecast/);
     assert.doesNotMatch(weatherSummary,/yesterday|five days/i);

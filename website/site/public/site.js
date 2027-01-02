@@ -4289,6 +4289,35 @@ async function copyText(value) {
   }
 }
 
+const installCommand = document.querySelector('#install-command');
+const commandStatus = document.querySelector('#install-copy-status');
+const copyCommand = document.querySelector('[data-copy-command]');
+copyCommand.hidden = false;
+copyCommand.addEventListener('click', async () => {
+  commandStatus.textContent = '';
+  if (await copyText(installCommand.textContent)) {
+    commandStatus.textContent = t('copied');
+  } else {
+    installCommand.focus({preventScroll: true});
+    const range = document.createRange();
+    range.selectNodeContents(installCommand);
+    const selection = window.getSelection();
+    selection.removeAllRanges();
+    selection.addRange(range);
+    commandStatus.textContent = t('install.copyCommandError');
+  }
+});
+
+for (const link of document.querySelectorAll('[data-download]')) {
+  link.addEventListener('click', event => {
+    if (event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    pageNavigate(document.getElementById('install'), {
+      focus: true,
+      hash: location.hash === '#install' ? undefined : 'install',
+    });
+  });
+}
+
 for (const button of document.querySelectorAll('[data-mobile-copy]')) {
   button.addEventListener('click', async () => {
     clearTimeout(copyTimer);
@@ -4346,6 +4375,7 @@ function setLanguage(code) {
   document.documentElement.lang = language;
   syncLocalizedHead();
   translate(document);
+  commandStatus.textContent = '';
   manualUrl.value = `https://cala.pandatrack.app/${language}/`;
   for (const link of document.querySelectorAll('[data-legal-page]')) link.href = link.dataset[language + 'Href'];
   for (const link of document.querySelectorAll('[data-install-guide]')) link.href = installGuides[language];

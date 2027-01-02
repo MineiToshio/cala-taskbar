@@ -67,6 +67,7 @@ run() {
 }
 run verify-strings python3 tests/verify-strings.py
 run finalize-export node tests/finalize-export.cjs
+run "installation (/en/, /es/, $engine)" node tests/installation.cjs "$base" "$engine"
 run performance node tests/performance.cjs "$base/en/" "$scratch/performance.json"
 run "verify-tokens ($engine)" env CALA_ENGINE="$engine" node tests/verify-tokens.cjs "$base/en/"
 run verify-mutations env CALA_ENGINE=chromium python3 tests/verify-mutations.py "$base/en/"

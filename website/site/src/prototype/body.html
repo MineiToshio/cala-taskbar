@@ -170,7 +170,7 @@
         <div class="hero-action-cell">
           <div id="hero-rest">
             <div class="hero-actions">
-              <a class="button button-primary" data-download><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg><span data-i18n="download"></span></a>
+              <a class="button button-primary" data-download target="_blank" rel="noopener"><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg><span data-i18n="download"></span></a>
               <button class="button" id="tour-start" type="button" aria-controls="tour-buttons" data-guide-control><svg class="icon" aria-hidden="true"><use href="#i-play"/></svg><span data-i18n="demo.start"></span></button>
             </div>
             <p class="specs" data-i18n="specs"></p>
@@ -294,19 +294,53 @@
     <div class="wrap">
       <header class="lower-intro"><h2 data-i18n="installTitle" id=install-title>Install Cala</h2><p data-i18n="installIntro">The same universal app runs on Apple silicon and Intel Macs with macOS 14 or later.</p></header>
       <article class="lower-install-option lower-dmg-option">
-        <header class="lower-install-heading"><span class="lower-glyph"><svg class="icon" aria-hidden="true"><use href="#i-disk"/></svg></span><div><h3 data-i18n="dmgTitle">Download the disk image</h3><p data-i18n="dmgStep1">On the GitHub release page, download the Cala file ending in .dmg.</p></div><a class="button lower-download" data-download><span data-i18n="download">Get the DMG on GitHub</span><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg></a></header>
+        <header class="lower-install-heading"><span class="lower-glyph"><svg class="icon" aria-hidden="true"><use href="#i-disk"/></svg></span><div><h3 data-i18n="dmgTitle">Download the disk image</h3><p data-i18n="dmgStep1">On the GitHub release page, download the Cala file ending in .dmg.</p></div><a class="button lower-download" data-download target="_blank" rel="noopener"><span data-i18n="download">Get the DMG on GitHub</span><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg></a></header>
         <ol class="lower-dmg-steps">
-          <li>
+          <li class="install-drag-step">
             <div class="lower-os-window" aria-hidden="true">
-                  <div class="lower-os-title"><span></span><b>Cala</b><span></span></div>
-                  <div class="lower-drag-art"><span><svg class="brand-mark" aria-hidden="true"><use href="#cala-logo"/></svg>Cala</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg><span><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span data-i18n="lower.applications">Applications</span></span></div>
-                </div>
-            <h4 data-i18n="lower.dragCala">Move Cala to Applications</h4>
-            <p data-i18n="dmgStep2">Open the DMG and drag Cala into Applications.</p>
+              <div class="lower-os-title"><span></span><b>Cala</b><span></span></div>
+              <div class="lower-drag-art"><span><svg class="brand-mark" aria-hidden="true"><use href="#cala-logo"/></svg>Cala</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg><span><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span data-i18n="lower.applications">Applications</span></span></div>
+            </div>
+            <div>
+              <h4 data-i18n="lower.dragCala">Move Cala to Applications</h4>
+              <p data-i18n="dmgStep2">Open Cala.dmg from your Downloads folder, then drag Cala into Applications.</p>
+            </div>
           </li>
           <li id="unlock">
-            <h4 data-i18n="lower.unlockOnce">If macOS asks for approval</h4>
-            <a class="lower-link" data-install-guide href="https://github.com/MineiToshio/cala-taskbar/blob/HEAD/README.md#option-2-download-the-file"><span data-i18n="unlockLink">Read the first-launch guide</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
+            <h4 data-i18n="lower.unlockOnce"></h4>
+            <p data-i18n="install.warningExplanation"></p>
+            <p class="install-source" data-i18n="install.officialSource"></p>
+            <div class="install-unlock-layout">
+              <figure class="lower-os-window install-warning">
+                <figcaption class="lower-os-title"><span aria-hidden="true"></span><b data-i18n="install.warningExample"></b></figcaption>
+                <div class="install-warning-body">
+                  <svg class="brand-mark" aria-hidden="true"><use href="#cala-logo"/></svg>
+                  <b data-i18n="install.warningTitle"></b>
+                  <p data-i18n="install.warningText"></p>
+                  <div class="install-warning-actions">
+                    <span class="install-warning-action install-warning-trash" data-i18n="install.trash"></span>
+                    <span class="install-warning-action install-warning-done" data-i18n="install.done"></span>
+                  </div>
+                </div>
+              </figure>
+              <div class="install-unlock-steps">
+                <h5 data-i18n="install.mac15"></h5>
+                <ol>
+                  <li data-i18n="install.openApplications"></li>
+                  <li><strong data-i18n="install.chooseDone"></strong> <span data-i18n="install.restoreFromDmg"></span></li>
+                  <li data-i18n="install.findSettings"></li>
+                  <li data-i18n="install.allow"></li>
+                  <li data-i18n="install.reopen"></li>
+                </ol>
+                <h5 data-i18n="install.mac14"></h5>
+                <ol>
+                  <li data-i18n="install.rightClick"></li>
+                  <li data-i18n="install.confirmOpen"></li>
+                </ol>
+                <p data-i18n="install.once"></p>
+              </div>
+            </div>
+            <a class="lower-link" data-install-guide><span data-i18n="unlockLink"></span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
           </li>
           <li>
             <h4 data-i18n="lower.welcomeSteps">Follow Cala’s welcome</h4>
@@ -314,6 +348,17 @@
             <p data-i18n="barDisplayCopy">If you choose the taskbar, it appears along the bottom of each display. Align its app icons left or center on each screen. If you choose the taskbar, setup also lets you hide the macOS Dock. Setup also asks whether Cala should open at login.</p>
           </li>
         </ol>
+      </article>
+      <article class="lower-install-option">
+        <header class="lower-install-heading">
+          <span class="lower-glyph"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg></span>
+          <div><h3 data-i18n="install.terminalTitle"></h3><p data-i18n="install.terminalHow"></p><p data-i18n="install.terminalWhat"></p></div>
+        </header>
+        <div class="command install-command">
+          <code id="install-command" tabindex="0">curl -fsSL https://raw.githubusercontent.com/MineiToshio/cala-taskbar/main/scripts/get-cala.sh | bash</code>
+          <button type="button" class="button" data-copy-command hidden><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span data-i18n="install.copyCommand"></span></button>
+        </div>
+        <p class="install-copy-status" role="status" id="install-copy-status"></p>
         <a class="lower-link lower-install-script" data-install-script href="https://github.com/MineiToshio/cala-taskbar/blob/HEAD/scripts/get-cala.sh"><span data-i18n="readScript">View the installation script</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
       </article>
     </div>
@@ -413,8 +458,14 @@
             <div><p data-i18n="requirementsA">Cala runs on macOS 14 (Sonoma) or later. The download is universal for Apple silicon and Intel.</p><p data-i18n="appLanguages">Use Cala in English or Spanish, or let it follow your Mac’s preferred language.</p></div>
           </details>
           <details class="lower-disclosure lower-question" >
-            <summary><span class="lower-glyph"><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg></span><span data-i18n="blockQ">Might macOS ask me to approve Cala?</span><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></summary>
-            <div><p data-i18n="blockA">After you move Cala to Applications, macOS may ask for approval the first time you open it. Read the first-launch guide for your macOS version.</p><a class="lower-link" data-install-guide href="https://github.com/MineiToshio/cala-taskbar/blob/HEAD/README.md#option-2-download-the-file" ><span data-i18n="unlockLink">Read the first-launch guide</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a></div>
+            <summary><span class="lower-glyph"><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg></span><span data-i18n="blockQ"></span><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></summary>
+            <div>
+              <p data-i18n="blockA"></p>
+              <div class="install-faq-links">
+                <a class="lower-link" href="#unlock"><span data-i18n="install.stepsLink"></span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
+                <a class="lower-link" data-install-guide><span data-i18n="unlockLink"></span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
+              </div>
+            </div>
           </details>
           <details class="lower-disclosure lower-question" >
             <summary><span class="lower-glyph"><svg class="icon" aria-hidden="true"><use href="#i-refresh"/></svg></span><span data-i18n="updatesQ">How do I update Cala?</span><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></summary>

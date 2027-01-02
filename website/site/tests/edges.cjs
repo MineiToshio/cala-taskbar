@@ -13,9 +13,15 @@ const [url,engine]=process.argv.slice(2);
   const window=id=>hero.locator('.desktop-windows [data-window='+id+']');
   const hit=async node=>assert.ok(await node.evaluate(el=>{const r=el.getBoundingClientRect();return el.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2))}));
   await gotoHome(page,url);
-  await page.route('https://github.com/MineiToshio/cala-taskbar/releases/latest/download/Cala.dmg',route=>route.fulfill({body:'Fixture'}));
+  await page.context().route('https://github.com/MineiToshio/cala-taskbar/releases/latest/download/Cala.dmg',route=>route.fulfill({
+    headers:{'content-disposition':'attachment; filename="Cala.dmg"'},
+    contentType:'application/octet-stream',
+    body:'Fixture',
+  }));
   const download=page.locator('#hero-rest .button-primary');await hit(download);
-  await Promise.all([page.waitForURL('https://github.com/MineiToshio/cala-taskbar/releases/latest/download/Cala.dmg'),download.click()]);
+  const [file]=await Promise.all([page.waitForEvent('download'),download.click()]);
+  assert.equal(file.suggestedFilename(),'Cala.dmg');
+  await page.waitForURL(new URL('#install',url).href);
   await page.goBack();
   const finder=bar('files');await finder.click();
   const red=window('files').locator('[data-window-action=close]');

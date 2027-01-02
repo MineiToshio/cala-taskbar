@@ -211,9 +211,28 @@
   .lower-install-note { color: var(--muted); font-size: 14px; }
   .lower-install-note a { margin-top: 8px; }
   .lower-dmg-steps { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 18px; margin: 19px 0 0; padding: 0; list-style: none; }
-  .lower-dmg-steps > li { min-width: 0; }
+  .lower-dmg-steps > li { min-width: 0; grid-column: 1 / -1; }
   .lower-dmg-steps h4 { margin-block: 10px 3px; font-size: 16px; }
   .lower-dmg-steps p, .lower-dmg-steps ol { color: var(--muted); font-size: 14px; }
+  #unlock { border-block: 1px solid var(--line); padding-block: var(--s4); }
+  #unlock > h4 { margin-top: 0; }
+  #unlock > p { max-width: 76ch; }
+  #unlock .install-source { margin-top: var(--s2); }
+  .install-unlock-layout { display: grid; gap: var(--s4); align-items: start; margin-top: var(--s4); }
+  .install-warning { width: 100%; max-width: 380px; }
+  .install-warning-body { display: grid; justify-items: center; gap: var(--s2); padding: var(--s4); text-align: center; }
+  .install-warning-actions { display: flex; flex-wrap: wrap; justify-content: center; gap: var(--s2); margin-top: var(--s1); }
+  .install-warning-action { border: 1px solid var(--control-line); border-radius: var(--r-control); padding: 4px 10px; font-size: 13px; }
+  .install-warning-trash { color: var(--muted); text-decoration: line-through; }
+  .install-warning-done { background: var(--accent); color: var(--accent-ink); border-color: var(--accent); font-weight: 680; }
+  .install-unlock-steps h5 { font-size: 14px; margin: 0 0 var(--s1); }
+  .install-unlock-steps ol { margin: 0 0 var(--s3); padding-inline-start: var(--s5); }
+  .install-unlock-steps li + li { margin-top: var(--s1); }
+  .install-unlock-steps strong { color: var(--text); }
+  .install-command { margin-top: var(--s3); background: var(--surface); }
+  .install-command code { user-select: text; }
+  .install-copy-status:not(:empty) { margin-top: var(--s2); color: var(--accent); font-size: 14px; }
+  .install-faq-links { display: grid; justify-items: start; }
   .lower-os-window { background: var(--surface); border: 1px solid var(--line); border-radius: 9px; overflow: hidden; }
   .lower-os-title {
     display: grid; grid-template-columns: 1fr auto 1fr; align-items: center; gap: 6px; min-height: 30px;
@@ -245,7 +264,8 @@
     .lower-terminal-layout[data-mode="compact"] #lower-terminal-window { width: 85%; }
     .lower-install-heading { grid-template-columns: auto minmax(0, 1fr); }
     .lower-install-heading > :last-child { grid-column: 2; justify-self: start; }
-    .lower-dmg-steps > li + li { margin-top: 8px; }
+    .install-command { flex-wrap: wrap; }
+    .install-command code { flex-basis: 100%; }
   }
 
   /* === v7-lower: permisos === */
@@ -393,7 +413,10 @@
   .manual-copy .button { justify-self: start; }
   @media (min-width: 711px) {
     .lower-dmg-steps { grid-template-columns: repeat(2,minmax(0,1fr)); align-items: start; }
-    .lower-dmg-steps > :last-child { grid-area: 1 / 2 / span 2; }
+    .install-drag-step { display: grid; grid-template-columns: minmax(0, 280px) minmax(0, 1fr); align-items: center; gap: var(--s5); }
+    .install-unlock-layout { grid-template-columns: minmax(0, 1fr) minmax(0, 380px); gap: var(--s5); }
+    .install-warning { grid-area: 1 / 2; }
+    .install-unlock-steps { grid-area: 1 / 1; }
     .lower-assurance-list > div { grid-template-columns: minmax(0,1fr) minmax(0,3fr); }
   }
 
