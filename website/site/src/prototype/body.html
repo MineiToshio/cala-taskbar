@@ -1,6 +1,17 @@
 <svg width="0" height="0" style="position:absolute" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
   <defs>
     <linearGradient id="logo-navy" x2="1" y2="1"><stop stop-color="#1C2944"/><stop offset="1" stop-color="#10192B"/></linearGradient>
+    <linearGradient id="folder-blue" x2="0" y2="1"><stop stop-color="#8ee0ff"/><stop offset="1" stop-color="#2294e3"/></linearGradient>
+    <symbol id="folder-apps" viewBox="0 0 64 64">
+        <path d="M4 17a5 5 0 0 1 5-5h14l5 5h27a5 5 0 0 1 5 5v26H4Z" fill="#1786cf"/>
+        <rect x="4" y="20" width="56" height="35" rx="5" fill="url(#folder-blue)" stroke="#baeaff" stroke-opacity=".55"/>
+        <path d="M24 43l11-15m-5 0 10 15m-16-5h16" stroke="#125775" stroke-opacity=".74" stroke-width="2.4" stroke-linecap="round"/>
+      </symbol>
+    <symbol id="warning-icon" viewBox="0 0 48 48">
+        <path d="M20.5 6.5a4 4 0 0 1 7 0l17 29.5a4 4 0 0 1-3.5 6H7a4 4 0 0 1-3.5-6Z" fill="#ffd05a" stroke="#fff1b7" stroke-width="1.5"/>
+        <path d="M24 17v11m0 5.5v.2" stroke="#52350a" stroke-width="3.8" stroke-linecap="round"/>
+      </symbol>
+    <symbol id="install-cursor" viewBox="0 0 19 25"><path d="M2 1.5v17l4.4-4 3.1 7.2 2.6-1.1-3.1-7 6.2-.5Z" fill="#111827" stroke="#fff" stroke-width="1.25" stroke-linejoin="round"/></symbol>
     <symbol id="cala-logo" viewBox="0 0 1024 1024">
       <rect x="32" y="32" width="960" height="960" rx="215" fill="url(#logo-navy)"/>
       <path d="M237 369c0-46 37-83 83-83h384c46 0 83 37 83 83v184c0 46-37 83-83 83H320c-46 0-83-37-83-83z" fill="#8DE4CD"/>
@@ -9,7 +20,6 @@
     </symbol>
     <symbol id="i-globe" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M3 12h18M12 3c5 5 5 13 0 18-5-5-5-13 0-18z"/></symbol>
     <symbol id="i-copy" viewBox="0 0 24 24"><rect x="8" y="8" width="12" height="12" rx="2"/><path d="M16 8V6a2 2 0 0 0-2-2H6a2 2 0 0 0-2 2v8a2 2 0 0 0 2 2h2"/></symbol>
-    <symbol id="i-terminal" viewBox="0 0 24 24"><path d="m5 6 6 6-6 6m8 0h6"/></symbol>
     <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v4h16v-4"/></symbol>
     <symbol id="i-folder" viewBox="0 0 24 24"><path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/></symbol>
     <symbol id="i-notes" viewBox="0 0 24 24"><rect x="5" y="3" width="14" height="18" rx="2"/><path d="M8 8h8m-8 4h8m-8 4h5"/></symbol>
@@ -290,77 +300,135 @@
     <p class="setup-more"><button type="button" class="text-button" data-setup-more="hideDock" data-i18n="native.hideDock"></button> · <button type="button" class="text-button" data-setup-more="alsoCmdTab" data-i18n="native.alsoCmdTab"></button> · <button type="button" class="text-button" data-setup-more="hideMenuBar" data-i18n="native.hideMenuBar"></button></p>
   </section>
   <!-- component: Installation -->
-  <section id="install" class="section lower-section lower-install" aria-labelledby="install-title">
+  <section id="install" class="section lower-install" aria-labelledby="install-title">
     <div class="wrap">
-      <header class="lower-intro"><h2 data-i18n="installTitle" id=install-title>Install Cala</h2><p data-i18n="installIntro">The same universal app runs on Apple silicon and Intel Macs with macOS 14 or later.</p></header>
-      <article class="lower-install-option lower-dmg-option">
-        <header class="lower-install-heading"><span class="lower-glyph"><svg class="icon" aria-hidden="true"><use href="#i-disk"/></svg></span><div><h3 data-i18n="dmgTitle">Download the disk image</h3><p data-i18n="dmgStep1">On the GitHub release page, download the Cala file ending in .dmg.</p></div><a class="button lower-download" data-download target="_blank" rel="noopener"><span data-i18n="download">Get the DMG on GitHub</span><svg class="icon" aria-hidden="true"><use href="#i-download"/></svg></a></header>
-        <ol class="lower-dmg-steps">
-          <li class="install-drag-step">
-            <div class="lower-os-window" aria-hidden="true">
-              <div class="lower-os-title"><span></span><b>Cala</b><span></span></div>
-              <div class="lower-drag-art"><span><svg class="brand-mark" aria-hidden="true"><use href="#cala-logo"/></svg>Cala</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg><span><svg class="icon" aria-hidden="true"><use href="#i-folder"/></svg><span data-i18n="lower.applications">Applications</span></span></div>
-            </div>
-            <div>
-              <h4 data-i18n="lower.dragCala">Move Cala to Applications</h4>
-              <p data-i18n="dmgStep2">Open Cala.dmg from your Downloads folder, then drag Cala into Applications.</p>
-            </div>
-          </li>
-          <li id="unlock">
-            <h4 data-i18n="lower.unlockOnce"></h4>
-            <p data-i18n="install.warningExplanation"></p>
-            <p class="install-source" data-i18n="install.officialSource"></p>
-            <div class="install-unlock-layout">
-              <figure class="lower-os-window install-warning">
-                <figcaption class="lower-os-title"><span aria-hidden="true"></span><b data-i18n="install.warningExample"></b></figcaption>
-                <div class="install-warning-body">
-                  <svg class="brand-mark" aria-hidden="true"><use href="#cala-logo"/></svg>
-                  <b data-i18n="install.warningTitle"></b>
-                  <p data-i18n="install.warningText"></p>
-                  <div class="install-warning-actions">
-                    <span class="install-warning-action install-warning-trash" data-i18n="install.trash"></span>
-                    <span class="install-warning-action install-warning-done" data-i18n="install.done"></span>
-                  </div>
-                </div>
-              </figure>
-              <div class="install-unlock-steps">
-                <h5 data-i18n="install.mac15"></h5>
-                <ol>
-                  <li data-i18n="install.openApplications"></li>
-                  <li><strong data-i18n="install.chooseDone"></strong> <span data-i18n="install.restoreFromDmg"></span></li>
-                  <li data-i18n="install.findSettings"></li>
-                  <li data-i18n="install.allow"></li>
-                  <li data-i18n="install.reopen"></li>
-                </ol>
-                <h5 data-i18n="install.mac14"></h5>
-                <ol>
-                  <li data-i18n="install.rightClick"></li>
-                  <li data-i18n="install.confirmOpen"></li>
-                </ol>
-                <p data-i18n="install.once"></p>
+      <header class="install-header">
+        <h2 id="install-title" data-i18n="installTitle"></h2>
+        <a class="button button-primary" data-download target="_blank" rel="noopener">
+          <svg class="icon" aria-hidden="true"><use href="#i-download"/></svg><span data-i18n="install.download"></span>
+        </a>
+      </header>
+
+      <fieldset class="install-versions" hidden>
+        <legend class="sr-only" data-i18n="install.version"></legend>
+        <input class="sr-only" type="radio" name="install-macos" id="install-macos-15" value="15" aria-controls="install-route-15" checked>
+        <label for="install-macos-15" data-i18n="install.mac15"></label>
+        <input class="sr-only" type="radio" name="install-macos" id="install-macos-14" value="14" aria-controls="install-route-14">
+        <label for="install-macos-14">macOS 14</label>
+      </fieldset>
+
+      <h3 class="install-fallback" id="install-heading-15" data-i18n="install.mac15"></h3>
+      <ol class="install-steps" id="install-route-15" role="list" aria-labelledby="install-heading-15">
+        <li>
+          <div class="install-scene" aria-hidden="true">
+            <div class="install-window">
+              <div class="install-chrome"><span class="install-traffic"><i></i><i></i><i></i></span></div>
+              <div class="install-drag">
+                <span><svg class="install-file-icon"><use href="#cala-logo"/></svg>Cala</span>
+                <svg class="icon install-drag-arrow"><use href="#i-arrow"/></svg>
+                <span class="install-drop"><svg class="install-file-icon"><use href="#folder-apps"/></svg><span data-i18n="lower.applications"></span></span>
               </div>
             </div>
-            <a class="lower-link" data-install-guide><span data-i18n="unlockLink"></span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
-          </li>
-          <li>
-            <h4 data-i18n="lower.welcomeSteps">Follow Cala’s welcome</h4>
-            <p data-i18n="welcome">Choose the taskbar, Zones or both. Zones alone needs Accessibility to move windows. The taskbar and switcher use Screen Recording for thumbnails. You can use the switcher on its own in Settings.</p>
-            <p data-i18n="barDisplayCopy">If you choose the taskbar, it appears along the bottom of each display. Align its app icons left or center on each screen. If you choose the taskbar, setup also lets you hide the macOS Dock. Setup also asks whether Cala should open at login.</p>
-          </li>
-        </ol>
-      </article>
-      <article class="lower-install-option">
-        <header class="lower-install-heading">
-          <span class="lower-glyph"><svg class="icon" aria-hidden="true"><use href="#i-terminal"/></svg></span>
-          <div><h3 data-i18n="install.terminalTitle"></h3><p data-i18n="install.terminalHow"></p><p data-i18n="install.terminalWhat"></p></div>
-        </header>
-        <div class="command install-command">
-          <code id="install-command" tabindex="0">curl -fsSL https://raw.githubusercontent.com/MineiToshio/cala-taskbar/main/scripts/get-cala.sh | bash</code>
-          <button type="button" class="button" data-copy-command hidden><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span data-i18n="install.copyCommand"></span></button>
-        </div>
-        <p class="install-copy-status" role="status" id="install-copy-status"></p>
-        <a class="lower-link lower-install-script" data-install-script href="https://github.com/MineiToshio/cala-taskbar/blob/HEAD/scripts/get-cala.sh"><span data-i18n="readScript">View the installation script</span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
-      </article>
+          </div>
+          <p class="install-caption"><span class="install-number" aria-hidden="true">1</span><span><span data-i18n="install.dragLead"></span> <strong data-i18n="install.dragAction"></strong></span></p>
+        </li>
+        <li id="unlock" tabindex="-1">
+          <div class="install-scene" aria-hidden="true">
+            <div class="install-window install-dialog install-warning">
+              <div class="install-dialog-heading">
+                <span class="install-emblem"><svg class="install-dialog-icon"><use href="#warning-icon"/></svg><svg class="install-badge"><use href="#cala-logo"/></svg></span>
+                <div><b data-i18n="install.warningTitle"></b><small data-i18n="install.warningHint"></small></div>
+              </div>
+              <div class="install-actions"><span class="install-os-button install-os-muted"><span data-i18n="install.trash"></span></span><span class="install-os-button install-os-primary"><span data-i18n="install.done"></span><svg class="install-cursor"><use href="#install-cursor"/></svg></span></div>
+            </div>
+          </div>
+          <p class="install-caption"><span class="install-number" aria-hidden="true">2</span><span><span data-i18n="install.openLead"></span> <strong data-i18n="install.dismissVerb"></strong><strong> <span data-i18n="install.quoteStart"></span><span data-i18n="install.done"></span><span data-i18n="install.quoteEnd"></span></strong></span></p>
+        </li>
+        <li>
+          <div class="install-scene" aria-hidden="true">
+            <div class="install-window install-settings">
+              <div class="install-chrome"><span class="install-traffic"><i></i><i></i><i></i></span><span data-i18n="install.settings"></span></div>
+              <div class="install-settings-body">
+                <div class="install-settings-rail">
+                  <svg class="icon"><use href="#i-wifi"/></svg><svg class="icon install-rail-selected"><use href="#i-lock"/></svg>
+                </div>
+                <div class="install-settings-pane">
+                  <b data-i18n="install.privacy"></b>
+                  <div class="install-security"><svg class="install-mini-app"><use href="#cala-logo"/></svg><span class="install-os-button install-os-primary"><span data-i18n="install.openAnyway"></span><svg class="install-cursor"><use href="#install-cursor"/></svg></span></div>
+                </div>
+              </div>
+            </div>
+          </div>
+          <p class="install-caption"><span class="install-number" aria-hidden="true">3</span><span><span class="install-settings-path"><span data-i18n="install.settings"></span> <span aria-hidden="true">→</span> <span data-i18n="install.privacy"></span>.</span> <strong><span data-i18n="install.press"></span> <span data-i18n="install.quoteStart"></span><span data-i18n="install.openAnyway"></span><span data-i18n="install.quoteEnd"></span></strong></span></p>
+        </li>
+        <li>
+          <div class="install-scene" aria-hidden="true">
+            <div class="install-window install-dialog install-confirm">
+              <div class="install-dialog-heading"><svg class="install-dialog-icon"><use href="#cala-logo"/></svg><b data-i18n="install.confirmTitle"></b></div>
+              <div class="install-actions"><span class="install-os-button install-os-muted"><span data-i18n="install.cancel"></span></span><span class="install-os-button install-os-primary"><span data-i18n="install.openAnyway"></span><svg class="install-cursor"><use href="#install-cursor"/></svg></span></div>
+            </div>
+          </div>
+          <p class="install-caption"><span class="install-number" aria-hidden="true">4</span><span><span data-i18n="install.confirmLead"></span> <strong data-i18n="install.confirmVerb"></strong><strong> <span data-i18n="install.quoteStart"></span><span data-i18n="install.openAnyway"></span><span data-i18n="install.quoteEnd"></span></strong></span></p>
+        </li>
+      </ol>
+      <h3 class="install-fallback" id="install-heading-14">macOS 14</h3>
+      <ol class="install-steps" id="install-route-14" role="list" aria-labelledby="install-heading-14">
+        <li>
+          <div class="install-scene" aria-hidden="true">
+            <div class="install-window">
+              <div class="install-chrome"><span class="install-traffic"><i></i><i></i><i></i></span></div>
+              <div class="install-drag">
+                <span><svg class="install-file-icon"><use href="#cala-logo"/></svg>Cala</span>
+                <svg class="icon install-drag-arrow"><use href="#i-arrow"/></svg>
+                <span class="install-drop"><svg class="install-file-icon"><use href="#folder-apps"/></svg><span data-i18n="lower.applications"></span></span>
+              </div>
+            </div>
+          </div>
+          <p class="install-caption"><span class="install-number" aria-hidden="true">1</span><span><span data-i18n="install.dragLead"></span> <strong data-i18n="install.dragAction"></strong></span></p>
+        </li>
+        <li>
+          <div class="install-scene" aria-hidden="true">
+            <div class="install-window">
+              <div class="install-chrome"><span class="install-traffic"><i></i><i></i><i></i></span><span data-i18n="lower.applications"></span></div>
+              <div class="install-finder">
+                <span class="install-selected"><svg class="install-file-icon"><use href="#cala-logo"/></svg>Cala</span>
+                <div class="install-menu"><span class="install-os-button install-os-primary"><span data-i18n="install.open"></span><svg class="install-cursor"><use href="#install-cursor"/></svg></span></div>
+              </div>
+            </div>
+          </div>
+          <p class="install-caption"><span class="install-number" aria-hidden="true">2</span><span><span data-i18n="install.finderLead"></span> <strong data-i18n="install.rightClick"></strong></span></p>
+        </li>
+        <li>
+          <div class="install-scene" aria-hidden="true">
+            <div class="install-window install-dialog install-confirm">
+              <div class="install-dialog-heading"><svg class="install-dialog-icon"><use href="#cala-logo"/></svg><b data-i18n="install.confirmTitle"></b></div>
+              <div class="install-actions"><span class="install-os-button install-os-muted"><span data-i18n="install.cancel"></span></span><span class="install-os-button install-os-primary"><span data-i18n="install.open"></span><svg class="install-cursor"><use href="#install-cursor"/></svg></span></div>
+            </div>
+          </div>
+          <p class="install-caption"><span class="install-number" aria-hidden="true">3</span><span><span data-i18n="install.confirmLead"></span> <strong data-i18n="install.confirmVerb"></strong><strong> <span data-i18n="install.quoteStart"></span><span data-i18n="install.open"></span><span data-i18n="install.quoteEnd"></span></strong></span></p>
+        </li>
+      </ol>
+
+      <div class="install-more">
+        <details>
+          <summary><span data-i18n="install.help"></span><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></summary>
+          <dl class="install-help">
+            <div><dt data-i18n="install.trashedQ"></dt><dd data-i18n="install.trashedA"></dd></div>
+            <div><dt data-i18n="install.missingQ"></dt><dd data-i18n="install.missingA"></dd></div>
+            <div><dt data-i18n="install.warningQ"></dt><dd data-i18n="install.warningA"></dd></div>
+            <div><dt data-i18n="install.versionQ"></dt><dd data-i18n="install.versionA"></dd></div>
+          </dl>
+        </details>
+        <details>
+          <summary><span data-i18n="install.terminalTitle"></span><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></summary>
+          <div class="command install-command">
+            <code id="install-command" tabindex="0">curl -fsSL https://raw.githubusercontent.com/MineiToshio/cala-taskbar/main/scripts/get-cala.sh | bash</code>
+            <button type="button" class="button" data-copy-command hidden><svg class="icon" aria-hidden="true"><use href="#i-copy"/></svg><span data-i18n="install.copyCommand"></span></button>
+          </div>
+          <p class="install-copy-status" role="status" id="install-copy-status"></p>
+          <a class="lower-link install-script" data-install-script href="https://github.com/MineiToshio/cala-taskbar/blob/HEAD/scripts/get-cala.sh"><span data-i18n="readScript"></span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
+        </details>
+      </div>
     </div>
   </section>
 
@@ -461,10 +529,7 @@
             <summary><span class="lower-glyph"><svg class="icon" aria-hidden="true"><use href="#i-lock"/></svg></span><span data-i18n="blockQ"></span><svg class="icon" aria-hidden="true"><use href="#i-chevron"/></svg></summary>
             <div>
               <p data-i18n="blockA"></p>
-              <div class="install-faq-links">
-                <a class="lower-link" href="#unlock"><span data-i18n="install.stepsLink"></span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
-                <a class="lower-link" data-install-guide><span data-i18n="unlockLink"></span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
-              </div>
+              <a class="lower-link" href="#install"><span data-i18n="install.stepsLink"></span><svg class="icon" aria-hidden="true"><use href="#i-arrow"/></svg></a>
             </div>
           </details>
           <details class="lower-disclosure lower-question" >

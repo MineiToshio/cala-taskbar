@@ -314,7 +314,8 @@ async function main() {
     const needRule = (selector,property,media) => required(mandatory.some(item => item.rule !== undefined &&
       item.selector.split(', ').includes(selector) && item.property === property &&
       (media === undefined || item.media.includes(media))), 'falta ficha CSS · ' + selector + ' / ' + property + (media ? ' / ' + media : ''));
-    for (const [selector,properties] of Object.entries(contract.requiredRules)) properties.forEach(property => needRule(selector,property));
+    const approvedRules = { ...contract.requiredRules, ...contract.approvedInstallRules };
+    for (const [selector,properties] of Object.entries(approvedRules)) properties.forEach(property => needRule(selector,property));
     for (const args of contract.breakpoints) needRule(...args);
     for (const [selector,property,value,file,source] of contract.cssTimings) {
       required(inventory.source.rules.some(rule=>rule.selector === selector && rule.declarations[property] === value),

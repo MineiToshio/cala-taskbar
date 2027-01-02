@@ -1,0 +1,41 @@
+{
+  "en": {
+    "15": [
+      "Open Cala.dmg and drag Cala to Applications.",
+      "Open Cala from Applications and click “Done.”",
+      "System Settings → Privacy & Security. Click “Open Anyway.”",
+      "To confirm, click “Open Anyway.”"
+    ],
+    "14": [
+      "Open Cala.dmg and drag Cala to Applications.",
+      "In Applications, right-click Cala and choose “Open.”",
+      "To confirm, click “Open.”"
+    ]
+  },
+  "es": {
+    "15": [
+      "Abre Cala.dmg y arrastra Cala a Aplicaciones.",
+      "Abre Cala desde Aplicaciones y pulsa «Listo».",
+      "Configuración del Sistema → Privacidad y seguridad. Pulsa «Abrir de todos modos».",
+      "Para confirmar, pulsa «Abrir de todos modos»."
+    ],
+    "14": [
+      "Abre Cala.dmg y arrastra Cala a Aplicaciones.",
+      "En Aplicaciones, haz clic derecho en Cala y elige «Abrir».",
+      "Para confirmar, pulsa «Abrir»."
+    ]
+  },
+  "es-ES": {
+    "15": [
+      "Abre Cala.dmg y arrastra Cala a Aplicaciones.",
+      "Abre Cala desde Aplicaciones y pulsa «Aceptar».",
+      "Ajustes del Sistema → Privacidad y seguridad. Pulsa «Abrir igualmente».",
+      "Para confirmar, pulsa «Abrir igualmente»."
+    ],
+    "14": [
+      "Abre Cala.dmg y arrastra Cala a Aplicaciones.",
+      "En Aplicaciones, haz clic derecho en Cala y elige «Abrir».",
+      "Para confirmar, pulsa «Abrir»."
+    ]
+  }
+}

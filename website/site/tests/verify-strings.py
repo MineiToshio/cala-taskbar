@@ -24,6 +24,7 @@ class RenderedCopy(HTMLParser):
         super().__init__()
         self.copy = []
         self.labels = []
+        self.spain = []
         self.runtime = []
         self.commands = []
         self.target = None
@@ -37,6 +38,8 @@ class RenderedCopy(HTMLParser):
         if key := attrs.get('data-i18n-label'):
             self.labels.append((key, attrs.get('aria-label')))
         if key := attrs.get('data-i18n'):
+            if 'data-es-es' in attrs:
+                self.spain.append((key, attrs['data-es-es']))
             assert self.target is None, f'Nested translated node: {key}'
             self.target = (tag, self.copy, key, [])
         if tag == 'script' and attrs.get('id') == 'cala-strings':
@@ -68,7 +71,7 @@ tour_copy = {'tour.count', 'tour.finish', 'tour.finderTitle', 'tour.switchTitle'
 tour_controls = {'v10.back', 'demo.next', 'demo.pause', 'v10.endTour', 'v10.yourTurn', 'v10.startAgain', 'v10.allFeatures'}
 # Edits after approval: the stable Cala.dmg download and later app changes.
 app_sync_edits = {
-    'dmgStep1', 'uninstallA', 'v9.widget.user.needs', 'locationPurpose', 'lower.usageTech',
+    'uninstallA', 'v9.widget.user.needs', 'locationPurpose', 'lower.usageTech',
     'projectsNetwork', 'native.reviewSpace', 'native.diskAvailable',
     'v12.permNotifications',
 }
@@ -77,14 +80,35 @@ music_copy = {
     'native.musicService', 'native.musicSignIn',
 }
 storage_copy = {'native.purgeableNote'}
-install_edits = {'blockA', 'blockQ', 'dmgStep2', 'lower.unlockOnce', 'unlockLink'}
-install_markup = tuple('install.' + key for key in (
-    'warningExplanation', 'officialSource', 'warningExample', 'warningTitle', 'warningText',
-    'trash', 'done', 'mac15', 'openApplications', 'chooseDone', 'restoreFromDmg',
-    'findSettings', 'allow', 'reopen', 'mac14', 'rightClick', 'confirmOpen', 'once',
-    'terminalTitle', 'terminalHow', 'terminalWhat', 'copyCommand', 'stepsLink',
-))
-install_copy = set(install_markup) | {'install.copyCommandError'}
+install_edits = {'blockA', 'blockQ', 'unlockLink'}
+retired_install = {
+    'barDisplayCopy', 'dmgStep1', 'dmgStep2', 'dmgTitle', 'installIntro',
+    'lower.dragCala', 'lower.unlockOnce', 'lower.welcomeSteps', 'welcome',
+}
+install_markup = {'install.' + key for key in (
+    'cancel', 'confirmLead', 'confirmTitle', 'confirmVerb', 'copyCommand', 'dismissVerb',
+    'done', 'download', 'dragAction', 'dragLead', 'finderLead', 'help', 'mac15', 'missingA',
+    'missingQ', 'open', 'openAnyway', 'openLead', 'press', 'privacy', 'quoteEnd', 'quoteStart',
+    'rightClick', 'settings', 'terminalTitle', 'trash', 'trashedA', 'trashedQ', 'version',
+    'versionA', 'versionQ', 'warningA', 'warningHint', 'warningQ', 'warningTitle',
+)}
+install_copy = install_markup | {'install.copyCommandError', 'install.stepsLink'}
+spain = load((root / 'src/i18n/es-ES.json').read_text())
+assert spain == {
+    'install.done': 'Aceptar',
+    'install.missingQ': 'No aparece «Abrir igualmente»',
+    'install.openAnyway': 'Abrir igualmente',
+    'install.settings': 'Ajustes del Sistema',
+    'install.trash': 'Trasladar a la Papelera',
+    'install.trashedQ': 'Ya trasladé Cala a la Papelera',
+    'install.versionA': 'En tu Mac, abre el menú Apple  → Acerca de este Mac.',
+    'install.warningTitle': 'No se ha abierto Cala',
+}
+mac_labels = {
+    'en': ('“Cala” Not Opened', 'Apple could not verify…', 'Done', 'Move to Trash', 'Open Anyway', 'System Settings'),
+    'es': ('No se abrió “Cala”', 'Apple no pudo verificar…', 'Listo', 'Mover al basurero', 'Abrir de todos modos', 'Configuración del Sistema'),
+}
+mac_label_keys = ('warningTitle', 'warningHint', 'done', 'trash', 'openAnyway', 'settings')
 neon_markup = ('v9.widget.neon.name', 'neonPrivacy')
 neon_copy = set(neon_markup) | {'v9.widget.neon.benefit', 'v9.widget.neon.needs'} | {
     'native.neon' + suffix for suffix in (
@@ -138,28 +162,120 @@ for lang, phrases in disclosures.items():
     assert phrases[0] in values[lang]['lower.usageTech'], f'{lang}: renewal request undisclosed'
     assert f'- **Neon.** {values[lang]["neonPrivacy"]}' in policy, f'{lang}: Neon disclosure'
 
-approved_markup = RenderedCopy((design / 'index.html').read_text())
+section_pattern = re.compile(r'<section id="install"[^>]*>.*?</section>', re.S)
+install_instructions = load((root / 'tests/installation-copy.json').read_text())
+install_sequence = [
+    'installTitle', 'install.download', 'install.version', 'install.mac15', 'install.mac15',
+    # macOS 15 and later
+    'lower.applications', 'install.dragLead', 'install.dragAction',
+    'install.warningTitle', 'install.warningHint', 'install.trash', 'install.done',
+    'install.openLead', 'install.dismissVerb', 'install.quoteStart', 'install.done', 'install.quoteEnd',
+    'install.settings', 'install.privacy', 'install.openAnyway',
+    'install.settings', 'install.privacy', 'install.press',
+    'install.quoteStart', 'install.openAnyway', 'install.quoteEnd',
+    'install.confirmTitle', 'install.cancel', 'install.openAnyway',
+    'install.confirmLead', 'install.confirmVerb', 'install.quoteStart', 'install.openAnyway', 'install.quoteEnd',
+    # macOS 14
+    'lower.applications', 'install.dragLead', 'install.dragAction',
+    'lower.applications', 'install.open', 'install.finderLead', 'install.rightClick',
+    'install.confirmTitle', 'install.cancel', 'install.open',
+    'install.confirmLead', 'install.confirmVerb', 'install.quoteStart', 'install.open', 'install.quoteEnd',
+    # Disclosures
+    'install.help', 'install.trashedQ', 'install.trashedA', 'install.missingQ', 'install.missingA',
+    'install.warningQ', 'install.warningA', 'install.versionQ', 'install.versionA',
+    'install.terminalTitle', 'install.copyCommand', 'readScript',
+]
+assert set(install_sequence) == install_markup | {'installTitle', 'lower.applications', 'readScript'}
+assert set(spain) <= set(install_sequence)
+approved_markup = RenderedCopy(section_pattern.sub('', (design / 'index.html').read_text()))
 repo = root.parent.parent
+
+
+def plain(html):
+    class VisibleText(HTMLParser):
+        def __init__(self):
+            super().__init__()
+            self.chunks = []
+
+        def handle_starttag(self, tag, attrs):
+            if tag in {'li', 'div', 'p', 'summary', 'header', 'h2', 'small'} or (
+                'install-os-button' in dict(attrs).get('class', '').split()
+            ):
+                self.chunks.append(' ')
+
+        def handle_data(self, data):
+            self.chunks.append(data)
+
+    parser = VisibleText()
+    parser.feed(html)
+    return ''.join(parser.chunks)
+
+
+def count_words(text):
+    return len(re.findall(r"\w+(?:[.'’\-]\w+)*", text))
+
+
 for lang, dictionary in values.items():
     approved = load((design / 'i18n' / f'{lang}.json').read_text()) | changed[lang]
-    expected_keys = approved.keys() | legal | report_faq | tour_copy | weather_copy | music_copy | storage_copy | neon_copy | install_copy
+    assert retired_install <= approved.keys()
+    expected_keys = (approved.keys() - retired_install) | legal | report_faq | tour_copy | weather_copy | music_copy | storage_copy | neon_copy | install_copy
     assert dictionary.keys() == expected_keys, f'{lang}: {sorted(dictionary.keys() ^ expected_keys)}'
-    differences = [key for key, value in approved.items() if dictionary[key] != value and key not in report_edits | app_sync_edits | install_edits]
+    differences = [key for key, value in approved.items() if key not in retired_install and
+                   dictionary[key] != value and key not in report_edits | app_sync_edits | install_edits]
     assert not differences, (lang, differences)
 
-    page = RenderedCopy((root / 'out' / lang / 'index.html').read_text())
+    deployed = (root / 'out' / lang / 'index.html').read_text()
+    page = RenderedCopy(deployed)
+    outside = RenderedCopy(section_pattern.sub('', deployed))
     assert page.locale == lang, page.locale
     readme = (repo / ('README.md' if lang == 'en' else 'README.es.md')).read_text()
     option = 'Option' if lang == 'en' else 'Opción'
     command = re.search(rf'^### {option} 1:.*?\n```bash\n([^\n]+)\n```', readme, re.M | re.S)[1]
     assert page.commands == [('install-command', command)], (lang, page.commands)
-    assert [(key, value) for key, value in page.copy if key in install_copy] == [
-        (key, dictionary[key]) for key in install_markup
-    ]
+    assert tuple(dictionary['install.' + key] for key in mac_label_keys) == mac_labels[lang]
+    section = section_pattern.search(deployed)[0]
+    install = RenderedCopy(section)
+    assert install.copy == [(key, dictionary[key]) for key in install_sequence]
+    assert page.spain == [(key, spain[key]) for key in install_sequence if key in spain]
+    assert [key for key, _ in outside.copy if key in install_copy] == ['install.stepsLink']
+    assert re.search(r'<a [^>]*href="#install"[^>]*>\s*<span data-i18n="install.stepsLink">', deployed)
+    assert not re.search(r'<details[^>]*\bopen\b', section)
+    assert len(re.findall(r'<details(?:\s|>)', section)) == 2
+    assert re.search(r'<input(?=[^>]*id="install-macos-15")(?=[^>]*\bchecked\b)', section)
+    summaries = re.findall(r'<summary[^>]*>.*?</summary>', section, re.S)
+    header = re.search(r'<header[^>]*>.*?</header>', section, re.S)[0]
+    options = re.findall(r'<label[^>]*>.*?</label>', section, re.S)
+    for variant in ([lang, 'es-ES'] if lang == 'es' else [lang]):
+        localized_section = section
+        if variant == 'es-ES':
+            localized_section = re.sub(
+                r'<(\w+)[^>]* data-es-es="([^"]*)"[^>]*>[^<]*</\1>',
+                lambda match: f'<{match[1]}>{match[2]}</{match[1]}>',
+                section,
+            )
+        for version, expected_captions in install_instructions[variant].items():
+            route = re.search(rf'<ol(?=[^>]*id="install-route-{version}")([^>]*)>(.*?)</ol>', localized_section, re.S)
+            assert not re.search(r'\bhidden\b', route[1]), (lang, version, 'route unavailable without JS')
+            assert len(re.findall(r'<li(?:\s|>)', route[2])) == len(expected_captions)
+            captions = re.findall(r'<p class="install-caption">.*?</p>', route[2], re.S)
+            instructions = [
+                ' '.join(plain(re.sub(r'<span class="install-number".*?</span>', '', caption)).split())
+                for caption in captions
+            ]
+            assert instructions == expected_captions, (variant, version, instructions)
+            assert max(map(count_words, instructions)) <= 12
+            visible = plain(' '.join([header, *options, route[2], *summaries]))
+            words = count_words(visible)
+            assert words <= 90, (variant, version, words)
+            print(f'{variant} / macOS {version}: {words} visible words (illustrations and numbers included)')
     for kind in ('copy', 'labels'):
-        actual = [(key, value) for key, value in getattr(page, kind)
+        actual = [(key, value) for key, value in getattr(outside, kind)
                   if key not in legal | report_faq | tour_controls | set(weather_faq) | set(neon_markup) | install_copy]
         expected = [(key, dictionary[key]) for key, _ in getattr(approved_markup, kind) if key not in tour_controls]
+        # The obsolete GitHub link was removed from the FAQ. The Privacy link is shared.
+        if kind == 'copy':
+            last_guide = max(index for index, (key, _) in enumerate(expected) if key == 'unlockLink')
+            del expected[last_guide]
         assert actual == expected, (
             lang, kind, 'counts', len(actual), len(expected),
             [(a, b) for a, b in zip(actual, expected) if a != b],
@@ -181,3 +297,5 @@ for lang, dictionary in values.items():
     [(key, runtime)] = page.runtime
     assert load(runtime) == values, f'{lang}: deployed runtime dictionaries differ'
     print(f'{lang}: {len(dictionary)} keys, {len(page.copy)} rendered strings, {len(page.labels)} rendered labels, claim evidence and runtime parity')
+
+assert 'Abrir igualmente' not in (root / 'out/llms.txt').read_text()

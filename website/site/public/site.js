@@ -9,7 +9,11 @@ function t(key) {
   return strings[language][key];
 }
 function translate(root) {
-  for (const element of root.querySelectorAll('[data-i18n]')) element.textContent = t(element.dataset.i18n);
+  const spanishPreference = navigator.languages?.find(code => /^es(?:-|$)/i.test(code));
+  const prefersSpain = language === 'es' && spanishPreference?.toLowerCase() === 'es-es';
+  for (const element of root.querySelectorAll('[data-i18n]')) {
+    element.textContent = (prefersSpain ? element.dataset.esEs : undefined) ?? t(element.dataset.i18n);
+  }
   for (const element of root.querySelectorAll('[data-i18n-label]')) element.setAttribute('aria-label',t(element.dataset.i18nLabel));
 }
 // ST: the same Header, Row, Toggle, Slider and panel renderers are used across scenes.
@@ -2865,6 +2869,9 @@ function followHash(initial = false) {
     history.replaceState({calaHash:hash},'','#'+hash);
     pageNavigate(document.getElementById('widgets'),{instant:true});
     openTrayPlacement();
+  } else if (id === 'unlock') {
+    selectInstallRoute('15');
+    pageNavigate(document.getElementById('unlock'), {instant: true});
   } else if (hash && hash !== current) {
     history.replaceState({calaHash:hash},'','#'+hash);
     pageNavigate(document.getElementById(id),{instant:initial});
@@ -4290,6 +4297,18 @@ async function copyText(value) {
 }
 
 const installCommand = document.querySelector('#install-command');
+const installVersions = document.querySelector('.install-versions');
+const installModern = document.getElementById('install-route-15');
+const installSonoma = document.getElementById('install-route-14');
+function selectInstallRoute(version) {
+  document.getElementById('install-macos-' + version).checked = true;
+  installModern.hidden = version !== '15';
+  installSonoma.hidden = version !== '14';
+}
+selectInstallRoute('15');
+for (const heading of document.querySelectorAll('.install-fallback')) heading.hidden = true;
+installVersions.hidden = false;
+installVersions.addEventListener('change', event => selectInstallRoute(event.target.value));
 const commandStatus = document.querySelector('#install-copy-status');
 const copyCommand = document.querySelector('[data-copy-command]');
 copyCommand.hidden = false;

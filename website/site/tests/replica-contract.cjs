@@ -81,8 +81,6 @@ const requiredRules = {
   '.replica .agenda-event button': ['border-top-left-radius','font-size'],
   '.join-pill small': ['font-size'],
   '.site-nav': ['display','column-gap'],
-  '.lower-install-heading': ['display','grid-template-columns','column-gap'],
-  '.lower-dmg-steps': ['grid-template-columns'],
   '.v9-chapter': ['grid-template-columns','column-gap'],
   '.v9-chapter:nth-of-type(2n)': ['grid-template-columns'],
   '.explorer': ['grid-template-columns','column-gap'],
@@ -100,6 +98,11 @@ const requiredRules = {
   '.guide-pointer': ['position','z-index'],
   '.tour-pointer': ['transform-origin'],
   '.theme-picker': ['grid-template-columns','width','column-gap'],
+};
+// These rules belong to the approved v12 fixtures. installation.cjs tests the new live section.
+const approvedInstallRules = {
+  '.lower-install-heading': ['display','grid-template-columns','column-gap'],
+  '.lower-dmg-steps': ['grid-template-columns'],
 };
 const breakpoints = [
   ['.lower-install-heading','grid-template-columns','(max-width: 710px)'],
@@ -141,4 +144,4 @@ function pointerSamples(distance) {
   return { duration, positions, offsets: times.map(time => time / duration) };
 }
 
-module.exports = {behaviors,pointerSamples,media,requiredRules,breakpoints,cssTimings,namedThemes,tourPace,siteTimings};
+module.exports = {behaviors,pointerSamples,media,requiredRules,approvedInstallRules,breakpoints,cssTimings,namedThemes,tourPace,siteTimings};

@@ -1,0 +1,10 @@
+{
+  "install.done": "Aceptar",
+  "install.missingQ": "No aparece «Abrir igualmente»",
+  "install.openAnyway": "Abrir igualmente",
+  "install.settings": "Ajustes del Sistema",
+  "install.trash": "Trasladar a la Papelera",
+  "install.trashedQ": "Ya trasladé Cala a la Papelera",
+  "install.versionA": "En tu Mac, abre el menú Apple  → Acerca de este Mac.",
+  "install.warningTitle": "No se ha abierto Cala"
+}

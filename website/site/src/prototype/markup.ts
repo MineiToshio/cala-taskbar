@@ -2,12 +2,14 @@ import { readFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { load } from 'cheerio';
 import { downloadUrl, homePaths, latestReleaseUrl, legalPaths, licenseUrl, origin, strings, type LegalPageKind, type Locale } from '@/site';
+import spain from '@/i18n/es-ES.json';
 
 const template = readFileSync(join(process.cwd(), 'src/prototype/body.html'), 'utf8');
 
 export function localizedMarkup(locale: Locale) {
   const $ = load(template, null, false);
   const dictionary: Record<string, string> = strings[locale];
+  const spanishLabels: Record<string, string> = spain;
   const translate = (key: string) => {
     if (!Object.hasOwn(dictionary, key)) {
       throw new Error(`Missing Cala translation for ${locale}: ${key}`);
@@ -17,7 +19,9 @@ export function localizedMarkup(locale: Locale) {
 
   $('[data-i18n]').each((_, element) => {
     const node = $(element);
-    node.text(translate(node.attr('data-i18n')!));
+    const key = node.attr('data-i18n')!;
+    node.text(translate(key));
+    if (Object.hasOwn(spanishLabels, key)) node.attr('data-es-es', spanishLabels[key]);
   });
   $('[data-i18n-label]').each((_, element) => {
     const node = $(element);
